@@ -1,0 +1,4 @@
+bin/
+.planestep/
+e2e/.work/
+e2e-run.log

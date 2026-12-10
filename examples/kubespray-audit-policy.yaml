@@ -1,0 +1,59 @@
+# Example: roll a kube-apiserver audit-policy change through a Kubespray cluster,
+# one control-plane member at a time. Adjust paths, counts and the allowed lines to
+# your change; run `planestep plan -f this.yaml` first.
+name: audit policy +3 rules, maxbackup 10 -> 30
+kube:
+  kubeconfig: ~/.kube/configs/mycluster.yaml   # any kubeconfig that reaches the API through a VIP or LB
+  context: admin@mycluster
+remote:
+  kind: ansible
+  ansible:
+    # Relative paths here, in prepare and in apply resolve from `dir`.
+    inventory: inventory/mycluster/inventory.ini
+    dir: kubespray            # so ansible.cfg (and its ssh settings) apply
+members:
+  # Changed last: the member holding kube-vip's VIP (also watched node by node).
+  leaseLast: {namespace: kube-system, name: plndr-cp-lock}
+  # Kubespray re-renders the first control-plane host specially; keep it near the end.
+  last: [control-1]
+# Kubespray reads facts of the etcd and control-plane hosts when it renders one
+# member. Refresh them once, skipping the plays that would touch packages.
+prepare:
+  argv: [ansible-playbook, -i, inventory/mycluster/inventory.ini, playbooks/facts.yml,
+         "--limit=etcd,kube_control_plane", "--skip-tags=bootstrap_os,system-packages"]
+  dir: kubespray
+  timeout: 20m
+apply:
+  # upgrade_cluster_setup=true is what makes kubespray rewrite an existing
+  # kube-apiserver manifest (kubernetes-sigs/kubespray#9874).
+  argv: [ansible-playbook, -i, inventory/mycluster/inventory.ini, cluster.yml, --become,
+         "--limit={{host}}", "--tags=control-plane,download", --skip-tags=system-packages,
+         -e, upgrade_cluster_setup=true, -e, '{"download_run_once": false}']
+  dir: kubespray
+  timeout: 40m
+expect:
+  files:
+    - path: /etc/kubernetes/manifests/kube-apiserver.yaml
+      change: allowed
+      allow:
+        - '^\s*- --audit-log-maxbackup=\d+$'
+    - path: /etc/kubernetes/audit-policy/apiserver-audit-policy.yaml
+      change: required
+      count: {pattern: '^\s*- level:', before: 8, after: 11}
+    - path: /etc/kubernetes/manifests/kube-controller-manager.yaml
+    - path: /etc/kubernetes/manifests/kube-scheduler.yaml
+  # A policy-only change leaves the manifest identical; the restart check is what
+  # proves the new policy is loaded.
+  restart: [kube-apiserver]
+hold:
+  # Stop after each member; rerun to continue once the change is announced.
+  mode: exit
+watch:
+  nodes: [last]
+  interval: 10s
+hooks:
+  # One JSON object per event on stdin (member-start, member-done, held, ...).
+  event: {argv: [./notify.sh]}
+measure:
+  # Optional: by default the log path comes from the apiserver's --audit-log-path.
+  auditDir: /var/log/kubernetes/audit

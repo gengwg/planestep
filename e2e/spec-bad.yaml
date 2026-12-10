@@ -1,0 +1,29 @@
+# Negative case: the apply also changes --audit-log-maxsize, which the spec does not
+# declare. The gate must refuse after the first member and touch nothing else.
+name: e2e undeclared change (must be refused)
+kube:
+  kubeconfig: e2e/.work/kubeconfig
+remote:
+  kind: ansible
+  ansible:
+    inventory: e2e/.work/inventory.ini
+    module: ansible.builtin.raw
+    become: false
+members:
+  last: [planestep-e2e-control-plane]
+apply:
+  argv: [ansible-playbook, -i, e2e/.work/inventory.ini, e2e/apply.yml, --limit, "{{host}}", -e, maxbackup=20, -e, extra_flag=--audit-log-maxsize=200]
+  timeout: 5m
+expect:
+  files:
+    - path: /etc/kubernetes/manifests/kube-apiserver.yaml
+      change: required
+      allow: ['^\s*- --audit-log-maxbackup=20$', '^\s*- --audit-log-maxbackup=10$']
+    - path: /etc/kubernetes/audit/policy.yaml
+      change: required
+      count: {pattern: '^\s*- level:', before: 2, after: 3}
+  restart: [kube-apiserver]
+  restartTimeout: 4m
+hold:
+  mode: none
+snapshotDir: /root/planestep-bad

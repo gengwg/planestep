@@ -1,0 +1,38 @@
+# End-to-end spec against the kind cluster that e2e/run.sh builds. Paths are
+# relative to the repository root, where run.sh starts planestep.
+name: e2e audit change (maxbackup 10 -> 20, +1 rule)
+kube:
+  kubeconfig: e2e/.work/kubeconfig
+remote:
+  kind: ansible
+  ansible:
+    inventory: e2e/.work/inventory.ini
+    module: ansible.builtin.raw   # kind nodes have no Python
+    become: false                 # kind nodes run as root
+members:
+  # Stand-in for a VIP holder: changed last, and watched.
+  last: [planestep-e2e-control-plane]
+apply:
+  argv: [ansible-playbook, -i, e2e/.work/inventory.ini, e2e/apply.yml, --limit, "{{host}}", -e, maxbackup=20]
+  timeout: 5m
+expect:
+  files:
+    - path: /etc/kubernetes/manifests/kube-apiserver.yaml
+      change: required
+      allow: ['^\s*- --audit-log-maxbackup=20$', '^\s*- --audit-log-maxbackup=10$']
+    - path: /etc/kubernetes/audit/policy.yaml
+      change: required
+      count: {pattern: '^\s*- level:', before: 2, after: 3}
+    - path: /etc/kubernetes/manifests/kube-controller-manager.yaml
+    - path: /etc/kubernetes/manifests/kube-scheduler.yaml
+    - path: /etc/kubernetes/manifests/etcd.yaml
+  restart: [kube-apiserver]
+  restartTimeout: 4m
+hold:
+  mode: exit
+watch:
+  interval: 5s
+hooks:
+  event: {argv: [sh, -c, "cat >> e2e/.work/events.jsonl"]}
+measure:
+  auditDir: /var/log/kubernetes/audit

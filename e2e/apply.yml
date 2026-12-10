@@ -1,0 +1,34 @@
+# The change under test: raise --audit-log-maxbackup and add one audit rule, the
+# way an inventory-driven tool (kubespray, a config playbook) would. Uses raw only:
+# kind node images have no Python. Writes in place (cat >) so the kubelet sees a
+# modified manifest, never a stray temp file in the manifests directory.
+- name: Audit change for one control-plane member
+  hosts: all
+  gather_facts: false
+  vars:
+    maxbackup: 20
+    extra_flag: ""
+  tasks:
+    - name: Audit policy with one more rule
+      ansible.builtin.raw: |
+        cat > /etc/kubernetes/audit/policy.yaml <<'EOF'
+        apiVersion: audit.k8s.io/v1
+        kind: Policy
+        omitStages: [RequestReceived]
+        rules:
+          - level: None
+            users: ["system:apiserver"]
+          - level: Metadata
+            verbs: [create, update, patch, delete]
+          - level: None
+        EOF
+
+    - name: Raise the audit log backup count
+      ansible.builtin.raw: |
+        set -eu
+        M=/etc/kubernetes/manifests/kube-apiserver.yaml
+        sed -e 's/--audit-log-maxbackup=[0-9]*/--audit-log-maxbackup={{ maxbackup }}/' "$M" > /root/kas.new
+        {% if extra_flag %}sed -i -e 's/--audit-log-maxsize=[0-9]*/{{ extra_flag }}/' /root/kas.new{% endif %}
+
+        cat /root/kas.new > "$M"
+        rm -f /root/kas.new
