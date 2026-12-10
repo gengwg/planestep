@@ -1,0 +1,24 @@
+# Catalog change that needs the tenant's approval: maxbackup 20 -> 30, policy
+# file untouched.
+name: maxbackup 20 -> 30
+remote:
+  kind: ansible
+  ansible:
+    inventory: e2e/.work/inventory.ini
+    module: ansible.builtin.raw
+    become: false
+members:
+  last: [planestep-e2e-control-plane]
+apply:
+  argv: [ansible-playbook, -i, e2e/.work/inventory.ini, e2e/apply.yml, --limit, "{{host}}", -e, maxbackup=30]
+  timeout: 5m
+expect:
+  files:
+    - path: /etc/kubernetes/manifests/kube-apiserver.yaml
+      change: required
+      allow: ['^\s*- --audit-log-maxbackup=30$', '^\s*- --audit-log-maxbackup=20$']
+    - path: /etc/kubernetes/audit/policy.yaml
+      count: {pattern: '^\s*- level:', before: 3, after: 3}
+    - path: /etc/kubernetes/manifests/etcd.yaml
+  restart: [kube-apiserver]
+  restartTimeout: 4m

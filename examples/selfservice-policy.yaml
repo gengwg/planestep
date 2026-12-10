@@ -1,0 +1,26 @@
+# Example self-service policy for one cluster. Keep it in git next to the
+# rollout specs it names; tenants never see or edit it. Run passes with
+#   planestep reconcile -p this.yaml --watch 5m
+# from the machine that can reach the nodes (the same one `planestep run` uses).
+enabled: false                 # turn on deliberately, cluster by cluster
+kube:
+  kubeconfig: ~/.kube/configs/mycluster.yaml
+  context: admin@mycluster
+namespace: planestep-system    # where tenants create ControlPlaneChange requests
+timeZone: America/Los_Angeles
+notice: 72h                    # a request starts no sooner than 72h after it was created
+minWindowLeft: 1h              # don't start with less than 1h of the window left
+memberWindowLeft: 20m          # don't start another member with less than 20m left
+windows:
+  - {days: [Tue, Thu], start: "14:00", duration: 3h}
+exclusions:
+  - {from: 2026-12-21T00:00:00-08:00, to: 2027-01-04T00:00:00-08:00, reason: year-end change freeze}
+changes:
+  audit-policy-v2:
+    spec: kubespray-audit-policy.yaml
+    description: three more audit rules; keep 30 audit log backups
+  # A change the operator proposes and the tenant approves (spec.approved: true).
+  audit-policy-v2-approved:
+    spec: kubespray-audit-policy.yaml
+    description: the same change, run only once the tenant approves it
+    approval: true

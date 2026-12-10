@@ -73,6 +73,11 @@ type Options struct {
 	// HealthWait bounds how long a readiness check retries before it counts as a
 	// failure (the API can blip while a VIP moves). Default 60s.
 	HealthWait time.Duration
+	// BeforeMember, if set, runs before each member is started or resumed. An
+	// error holds the run there (exit 3) with the error as the reason.
+	BeforeMember func(ctx context.Context, j *journal.Journal, next *journal.Member) error
+	// OnEvent, if set, gets every event in-process, before the event hook runs.
+	OnEvent func(kind string, j *journal.Journal, m *journal.Member, msg string)
 }
 
 type Engine struct {
@@ -555,6 +560,14 @@ func (e *Engine) runOnce(ctx context.Context) error {
 	}
 
 	if e.s.Prepare != nil && j.Prepared == nil {
+		if e.opt.BeforeMember != nil && j.Next() != nil {
+			if err := e.opt.BeforeMember(ctx, j, j.Next()); err != nil {
+				msg := fmt.Sprintf("held before prepare: %v", err)
+				e.logf("%s", msg)
+				e.event(j, j.Next(), "held", msg)
+				return fail(ExitHeld, "%s", msg)
+			}
+		}
 		e.logf("prepare: %s", strings.Join(e.s.Prepare.Argv, " "))
 		if err := e.command(ctx, *e.s.Prepare, map[string]string{"run": j.RunID}, filepath.Join(e.opt.StateDir, j.RunID+"-prepare.log")); err != nil {
 			return fail(ExitError, "prepare failed: %v", err)
@@ -585,6 +598,14 @@ func (e *Engine) runOnce(ctx context.Context) error {
 		}
 		if m.State == journal.StateFailed && !e.opt.RetryFailed {
 			return fail(ExitGate, "%s failed earlier (%s); fix it, then rerun with --retry-failed", m.Node, m.Error)
+		}
+		if e.opt.BeforeMember != nil {
+			if err := e.opt.BeforeMember(ctx, j, m); err != nil {
+				msg := fmt.Sprintf("held before %s: %v", m.Node, err)
+				e.logf("%s", msg)
+				e.event(j, m, "held", msg)
+				return fail(ExitHeld, "%s", msg)
+			}
 		}
 		if err := e.member(ctx, j, m, watch[m.Node]); err != nil {
 			return err
@@ -1009,6 +1030,9 @@ func (e *Engine) command(ctx context.Context, c spec.Command, vars map[string]st
 
 // event sends one JSON line to the event hook. Failures are logged only.
 func (e *Engine) event(j *journal.Journal, m *journal.Member, kind, msg string) {
+	if e.opt.OnEvent != nil {
+		e.opt.OnEvent(kind, j, m, msg)
+	}
 	if e.s.Hooks.Event == nil {
 		return
 	}

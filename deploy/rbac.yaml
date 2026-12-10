@@ -1,0 +1,45 @@
+# Namespace and roles for self-service. Bind the requester Role to your tenant's
+# users or groups, and the runner Role to the identity planestep reconcile uses.
+# The runner also needs what a planestep run reads cluster-wide (nodes, the
+# control-plane static pods, /readyz); an admin kubeconfig on the operator
+# machine covers that, as for planestep run.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: planestep-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: planestep-requester
+  namespace: planestep-system
+rules:
+  - apiGroups: [planestep.dev]
+    resources: [controlplanechanges]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: planestep-runner
+  namespace: planestep-system
+rules:
+  - apiGroups: [planestep.dev]
+    resources: [controlplanechanges]
+    verbs: [get, list, watch]
+  - apiGroups: [planestep.dev]
+    resources: [controlplanechanges/status]
+    verbs: [get, patch, update]
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [create]
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    resourceNames: [planestep]   # the policy's lease.name; change both together
+    verbs: [get, update]

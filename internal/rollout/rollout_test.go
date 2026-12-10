@@ -537,3 +537,31 @@ func TestParseFilesCRAndNoise(t *testing.T) {
 		t.Fatal("a body without ==END is truncated output and must not count")
 	}
 }
+
+func TestBeforeMemberHoldsAndOnEventSeesProgress(t *testing.T) {
+	sm := newSim()
+	state := t.TempDir()
+	s, _ := spec.Parse([]byte(specYAML("hold: {mode: none}\n")))
+	var kinds []string
+	calls := 0
+	opt := Options{StateDir: state, Log: &bytes.Buffer{}, Poll: 5 * time.Millisecond, HealthWait: 50 * time.Millisecond,
+		BeforeMember: func(_ context.Context, _ *journal.Journal, next *journal.Member) error {
+			calls++
+			if calls == 2 {
+				return fmt.Errorf("window closed")
+			}
+			return nil
+		},
+		OnEvent: func(kind string, _ *journal.Journal, _ *journal.Member, _ string) { kinds = append(kinds, kind) },
+	}
+	err := New(s, &execx.Fake{Fn: sm.run}, opt).Run(context.Background())
+	if Code(err) != ExitHeld || !strings.Contains(err.Error(), "window closed") || len(sm.applied) != 1 {
+		t.Fatalf("want a hold before the second member: %v %v", err, sm.applied)
+	}
+	if strings.Join(kinds, ",") != "preflight-ok,member-start,member-done,held" {
+		t.Fatalf("events %v", kinds)
+	}
+	if err := New(s, &execx.Fake{Fn: sm.run}, opt).Run(context.Background()); err != nil || len(sm.applied) != 3 {
+		t.Fatalf("resume: %v %v", err, sm.applied)
+	}
+}

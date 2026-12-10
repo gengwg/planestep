@@ -1,0 +1,86 @@
+# ControlPlaneChange: a tenant's request for a control-plane change from the
+# operator's catalog. The tenant writes spec; only the runner writes status.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: controlplanechanges.planestep.dev
+spec:
+  group: planestep.dev
+  scope: Namespaced
+  names:
+    kind: ControlPlaneChange
+    listKind: ControlPlaneChangeList
+    plural: controlplanechanges
+    singular: controlplanechange
+    shortNames: [cpc]
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - {name: Change, type: string, jsonPath: .spec.change}
+        - {name: Phase, type: string, jsonPath: .status.phase}
+        - {name: Reason, type: string, jsonPath: .status.reason}
+        - {name: Progress, type: string, jsonPath: .status.progress}
+        - {name: Scheduled, type: string, jsonPath: .status.scheduledFor}
+        - {name: Age, type: date, jsonPath: .metadata.creationTimestamp}
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            spec:
+              type: object
+              required: [change]
+              properties:
+                change:
+                  description: Name of a change in the operator's catalog. Immutable.
+                  type: string
+                  maxLength: 63
+                  pattern: '^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+                  x-kubernetes-validations:
+                    - rule: self == oldSelf
+                      message: change is immutable; create a new request
+                notBefore:
+                  description: Do not start before this time. The operator's notice period and windows still apply.
+                  type: string
+                  format: date-time
+                approved:
+                  description: Approval for a change the catalog marks as needing it (operator proposes, tenant approves).
+                  type: boolean
+                suspend:
+                  description: Hold the request; a running rollout stops before its next member.
+                  type: boolean
+                note:
+                  description: Free text for the operator.
+                  type: string
+                  maxLength: 1024
+            status:
+              type: object
+              properties:
+                phase:
+                  type: string
+                  enum: [Pending, Scheduled, Running, Held, Succeeded, Failed, Rejected]
+                reason: {type: string}
+                message: {type: string}
+                observedGeneration: {type: integer, format: int64}
+                specSHA256: {type: string}
+                scheduledFor: {type: string, format: date-time}
+                startedAt: {type: string, format: date-time}
+                finishedAt: {type: string, format: date-time}
+                runner: {type: string}
+                journal: {type: string}
+                runID: {type: string}
+                progress: {type: string}
+                members:
+                  type: array
+                  items:
+                    type: object
+                    required: [node, state]
+                    properties:
+                      node: {type: string}
+                      state: {type: string}
+                      finishedAt: {type: string, format: date-time}
+                      message: {type: string}

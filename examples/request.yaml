@@ -1,0 +1,11 @@
+# What a tenant creates to ask for a catalog change. `kubectl get cpc -n
+# planestep-system` shows its phase, progress and when it is scheduled.
+apiVersion: planestep.dev/v1alpha1
+kind: ControlPlaneChange
+metadata:
+  name: audit-policy-v2
+  namespace: planestep-system
+spec:
+  change: audit-policy-v2
+  notBefore: "2026-12-15T22:00:00Z"   # optional; the notice period and windows still apply
+  note: requested by the security team, ticket SEC-123

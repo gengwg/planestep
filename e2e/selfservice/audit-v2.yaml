@@ -1,0 +1,30 @@
+# Catalog change for the self-service end-to-end test: the same audit change as
+# e2e/spec.yaml. Paths are relative to the repository root, where the test runs
+# planestep. The policy supplies the cluster and runs it without holds.
+name: audit policy +1 rule, maxbackup 10 -> 20
+remote:
+  kind: ansible
+  ansible:
+    inventory: e2e/.work/inventory.ini
+    module: ansible.builtin.raw   # kind nodes have no Python
+    become: false                 # kind nodes run as root
+members:
+  last: [planestep-e2e-control-plane]
+apply:
+  argv: [ansible-playbook, -i, e2e/.work/inventory.ini, e2e/apply.yml, --limit, "{{host}}", -e, maxbackup=20]
+  timeout: 5m
+expect:
+  files:
+    - path: /etc/kubernetes/manifests/kube-apiserver.yaml
+      change: required
+      allow: ['^\s*- --audit-log-maxbackup=20$', '^\s*- --audit-log-maxbackup=10$']
+    - path: /etc/kubernetes/audit/policy.yaml
+      change: required
+      count: {pattern: '^\s*- level:', before: 2, after: 3}
+    - path: /etc/kubernetes/manifests/kube-controller-manager.yaml
+    - path: /etc/kubernetes/manifests/kube-scheduler.yaml
+    - path: /etc/kubernetes/manifests/etcd.yaml
+  restart: [kube-apiserver]
+  restartTimeout: 4m
+watch:
+  interval: 5s

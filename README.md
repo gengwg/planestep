@@ -143,7 +143,8 @@ the burst of a fresh apiserver.
 
 ```
 go test -race ./...   # unit tests, including the engine against a simulated cluster
-e2e/run.sh         # three-control-plane kind cluster, real Ansible inventory
+e2e/run.sh           # three-control-plane kind cluster, real Ansible inventory
+e2e/selfservice.sh   # the same cluster, driven by a tenant's ControlPlaneChange requests
 ```
 
 The end-to-end test builds a kind cluster with audit logging, then: `plan` passes and
@@ -153,12 +154,99 @@ snapshot; the real change runs held, held, done in the planned order; every memb
 has the change and a restarted, Ready apiserver; the report renders and `measure`
 reads every member.
 
+The self-service test installs the CRD and RBAC on the same kind setup and acts as
+a tenant through a service account that holds only the requester Role: the tenant
+can create requests but not write their status or change what they ask for; a pass
+while another runner holds the lease does nothing; an unknown change is rejected, a
+`notBefore` request is scheduled, an approval-gated one waits; a due request runs on
+all three members and every member carries the change; an approved request during
+an exclusion is scheduled for its end; a suspended one waits and runs once resumed.
+
+## Self-service
+
+Stage 1 still needs someone to agree a time with the tenant and run the command.
+Self-service removes that loop: the tenant asks for a change, from a catalog you
+control, by creating a `ControlPlaneChange` in their cluster. `planestep reconcile`,
+run from your operator machine, admits each request against a policy file you keep
+in git and runs it inside your maintenance windows with the same engine, straight
+through, writing progress back to the request.
+
+```
+# operator, once per cluster
+planestep manifests | kubectl apply -f -          # CRD, namespace, requester and runner Roles
+kubectl -n planestep-system create rolebinding tenant --role=planestep-requester --group=<tenant-group>
+planestep reconcile -p policy.yaml --state /var/lib/planestep --watch 5m
+                                                  # or one pass from cron / a systemd timer
+
+# tenant
+kubectl apply -f request.yaml                     # spec.change: audit-policy-v2
+kubectl get cpc -n planestep-system
+NAME              CHANGE            PHASE       REASON      PROGRESS   SCHEDULED              AGE
+audit-policy-v2   audit-policy-v2   Scheduled   Scheduled              2026-12-15T22:00:00Z   3d
+```
+
+What each side controls:
+
+| The tenant (request `spec`) | The operator (policy in git) |
+|---|---|
+| `change`: which catalog entry (immutable) | `changes`: the catalog; each entry is a planestep spec |
+| `notBefore`: not before this time | `windows` (weekly, time zone) and `exclusions` (freezes; exclusions win) |
+| `approved`: consent to a change the catalog marks `approval: true` (the tenant may set it when creating the request, or later on one the operator proposed) | `notice`: minimum time from request to start |
+| `suspend`: hold it; a running rollout stops before its next member | `minWindowLeft`, `memberWindowLeft`: how much window a start and a member need |
+| deleting it stops a run before its next member | `enabled`: off by default; nothing runs without it |
+
+A request moves through these phases (`status.phase`, with a `reason` and a
+human-readable `message`; each change is also a Kubernetes Event on the request):
+
+| Phase | Reasons |
+|---|---|
+| `Pending` | `AwaitingApproval`, `Suspended`, `Queued` (one request runs at a time), `Blocked` (an earlier run stopped part-way; see below), `ChangeUnavailable`, `NoWindow` |
+| `Scheduled` | `scheduledFor` says when: after the notice period and `notBefore`, in the next window, after any exclusion |
+| `Running` | `progress` and `members` update as each member finishes |
+| `Held` | `WindowClosed` (resumes next window), `Suspended`, `Unhealthy`, `Interrupted`, `LeaseLost`, `Error`: picked up again by a later pass. `OtherRunner`, `JournalMissing`, `ChangeUnavailable`, `Deleted`: wait for the operator |
+| `Succeeded` | every member changed, restarted and healthy |
+| `Failed` | `MemberFailed` (gate, apply or restart check; the others untouched), `PreflightFailed` (nothing changed), `SpecChanged` |
+| `Rejected` | `UnknownChange`, `SpecChanged` (the catalog entry was edited after admission) |
+
+Safety on top of Stage 1:
+
+- **Tenants pick, never write.** A request names a catalog entry; it cannot carry
+  a command, a file or a flag. Only the runner can write `status` (status
+  subresource and RBAC).
+- **Fail closed.** No policy, `enabled: false`, an unloadable catalog entry or no
+  window means nothing runs.
+- **The admitted spec is pinned.** A request records the hash of the catalog's spec
+  file; if the operator edits that file afterwards, a waiting request is rejected
+  and a started one stops. Only the spec file is hashed: keep the playbooks and
+  inventory it uses in the same reviewed repository, and change them with the same
+  care.
+- **One runner per cluster.** A coordination Lease in the namespace, renewed
+  throughout a run, keeps two runners from working at once, and a lock on the state
+  directory keeps two passes on one machine apart (cron overlapping a long run, say).
+  A run resumes only from its own journal: another runner, or another `--state`
+  directory, needs that journal directory copied over and `--take-over`; without
+  it the request holds as `JournalMissing` rather than starting over. If a pass
+  dies holding the Lease, the next pass on the same machine takes it back instead
+  of waiting out its duration (the Lease identity carries the host name and process
+  ID; give each machine its own `--holder`, as the default does). A manual `planestep run --lease planestep-system/planestep`
+  takes the same Lease and keeps it while the run is held between members (up to
+  2h; rerun within that), so manual and self-service runs exclude each other.
+- **Windows bind every member.** The window and the request (`suspend`, deletion)
+  are checked again before each member, not only at the start. A member that has
+  started finishes, so size `memberWindowLeft` to your longest member.
+- **A run that stopped part-way blocks the queue.** If a run left the control plane
+  partly changed and will not resume (its request failed or was deleted), no new
+  request starts (`Blocked`) until the operator has checked the cluster and moved
+  that run's directory under `<state>/archive/`.
+
+Paths: a catalog entry's `spec` is relative to the policy file; paths inside the
+spec (inventory, playbooks) are relative to the directory `reconcile` runs in, as
+for `planestep run`. Exclusion times without an offset are UTC.
+
 ## Status
 
-Stage 1 of a larger plan: a CLI an operator (or an automation) runs. Next is a
-request object (a CRD or a queue entry) that a cluster's tenant can create to schedule
-a change inside an agreed maintenance window, with planestep as the executor. See
-[docs/DESIGN.md](docs/DESIGN.md#roadmap).
+Stage 1 (the CLI) and Stage 2 (self-service requests) are done. Possible next steps
+are in [docs/DESIGN.md](docs/DESIGN.md#roadmap).
 
 ## License
 

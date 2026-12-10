@@ -35,10 +35,18 @@ a stale fact cache that makes the renderer fail half-way, a diff nobody read.
 | Gardener | [maintenance time window](https://gardener.cloud/docs/gardener/shoot/shoot_maintenance/); `confineSpecUpdateRollout` holds spec changes for the window | the platform owns the control plane |
 | RKE2-based GPU clouds, e.g. [National Compute](https://docs.nationalcompute.com/kubernetes-versions-and-maintenance/) | notice, window-open and deadline; tenant can "Upgrade now" or "Schedule"; control-plane replicas rolled one at a time with health checks; runs serialized per site | in-platform; not reusable on other stacks |
 | [Thalassa Cloud](https://docs.thalassa.cloud/docs/kubernetes/scheduled-upgrades/) | tenant-chosen maintenance window (day, start, duration) | in-platform |
+| [CoreWeave CKS](https://docs.coreweave.com/products/cks/clusters/upgrade-kubernetes) | tenant starts the control-plane upgrade (console, API, Terraform) after eligibility checks | in-platform |
+| [Nebius](https://docs.nebius.com/kubernetes/maintenance/manage) | tenant labels a node `perform-maintenance=true` or a time, before the provider's deadline | in-platform, node maintenance |
+| [Crusoe AutoClusters](https://docs.crusoe.ai/orchestration/cmk/autoclusters/) | `propose` mode: the provider proposes a repair, the tenant approves with a label | in-platform, node repair |
+| [Lambda](https://docs.lambda.com/managed-kubernetes/cluster-upgrades/) | upgrade notes, tenant sign-off, a maintenance window scheduled together | by hand |
+| [GKE](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/maintenance-windows-and-exclusions), [AKS](https://learn.microsoft.com/en-us/azure/aks/planned-maintenance) | one recurring window plus exclusions (exclusions win); weekly schedules and not-allowed dates | in-platform |
 
 The pattern the platforms converge on is the same: declare the change, roll members
 one at a time with a health gate between them, and let the tenant choose (within
-limits) when. planestep brings the rolling-with-a-gate part to clusters that have no
+limits) when: by starting it themselves (CoreWeave, National Compute's "Upgrade now"),
+by picking a time before a deadline (Nebius, National Compute's "Schedule"), or by
+approving what the provider proposes (Crusoe's `propose` mode), always inside the
+provider's windows and freezes (GKE, AKS). planestep brings the rolling-with-a-gate part to clusters that have no
 platform, and leaves the "when" to a hold hook now and to a request object later.
 
 ## Choices
@@ -81,16 +89,47 @@ platform, and leaves the "when" to a hold hook now and to a request object later
 | failed member, rerun | refused until `--retry-failed`; the retry is checked the same way (gate against the original snapshot, restart after the last write) |
 | a second run while one is active | refused by the state-directory lock |
 
+## Self-service (Stage 2)
+
+The request is a namespaced `ControlPlaneChange` (`planestep.dev/v1alpha1`) in the
+tenant's own cluster, and the runner is the same CLI on the operator machine,
+polling. Choices:
+
+- **A request names a catalog entry, nothing more.** Tenants choose what and when;
+  the operator decides what a change is (a reviewed planestep spec in git) and when
+  changes may run (windows, exclusions, notice). A request cannot inject a command.
+- **Polling passes, not an in-cluster controller.** The apply step needs node access
+  the cluster should not hold, so the runner stays where `planestep run` runs. A pass
+  is idempotent; run it from cron, a timer or `--watch`.
+- **Kubernetes-native status.** Phase, reason, message, `scheduledFor`, progress and
+  per-member state on the object, Events for history, printer columns for
+  `kubectl get`. Tenants need no access to the operator's tools.
+- **Pin what was admitted.** The status records the catalog spec's hash at
+  admission; an edit afterwards rejects a waiting request and stops a started one.
+- **Re-check before every member.** Window, exclusions, `suspend`, deletion and the
+  lease are checked before each member, so a run does not start a member late in
+  the window (`memberWindowLeft`) or continue after the tenant pulls it. A member
+  that has started is never cut off half-way; a lost lease is the one exception,
+  and the interrupted member resumes from the journal.
+- **Partial runs need a person.** A run that stops part-way and will not resume
+  blocks new requests until the operator archives its journal, the same idea as
+  requiring a person to mark a stopped control-plane upgrade checked.
+- **The journal is the source of truth for resuming.** A lost final status write
+  is rebuilt from a finished journal instead of re-running; a resume without the
+  journal is refused instead of re-snapshotting changed members.
+- **Propose and approve.** A catalog entry with `approval: true` runs only once
+  `spec.approved` is true: the operator can create the request with a `notBefore`
+  and the tenant approves it, the Crusoe `propose` pattern. Approval records the
+  tenant's consent; a tenant can also give it when creating the request.
+
 ## Roadmap
 
 1. **Stage 1 (this repo):** the CLI, its gate and its journal; any apply command
    (Kubespray, Ansible, `kubeadm init phase control-plane`, a script); Ansible and
    SSH remotes; measure and report.
-2. **Stage 2:** a request object a tenant can create (`ControlPlaneChange`: which
-   change, `notBefore`, optional window), admitted against a policy file kept in git,
-   executed by planestep with `hold.mode: none` inside an agreed window, status
-   written back to the object. Pairs with standing maintenance windows and
-   notice-only change classes agreed with each tenant.
-3. Possible: change classes (notice-only vs. agreed-time) as data; a notifier that
-   posts the per-member messages; per-cluster serialization across operators and
-   machines (a Lease in the cluster; today's lock covers one state directory).
+2. **Stage 2 (this repo):** `ControlPlaneChange` requests, a policy file with the
+   catalog, windows, exclusions and notice, and `planestep reconcile`.
+3. Possible: a notifier that turns request Events into chat or email messages; an
+   operator-side "proposals" command that creates approval-gated requests across a
+   fleet; `planestep run` taking the cluster Lease by default when the self-service
+   namespace exists (today it takes it with `--lease`).

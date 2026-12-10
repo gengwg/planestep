@@ -1,0 +1,15 @@
+# Self-service policy for the end-to-end cluster: always open, no notice, two
+# catalog entries, one of them needing the tenant's approval.
+enabled: true
+kube:
+  kubeconfig: e2e/.work/kubeconfig
+windows:
+  - {days: [daily], start: "00:00", duration: 24h}
+changes:
+  audit-v2:
+    spec: audit-v2.yaml
+    description: one more audit rule and a longer audit log retention
+  maxbackup-30:
+    spec: maxbackup-30.yaml
+    description: keep 30 audit log backups
+    approval: true

@@ -228,7 +228,7 @@ func Parse(b []byte) (*Spec, error) {
 	return &s, nil
 }
 
-func expandHome(p string) string {
+func ExpandHome(p string) string {
 	if strings.HasPrefix(p, "~/") {
 		if h, err := os.UserHomeDir(); err == nil {
 			return h + p[1:]
@@ -238,8 +238,8 @@ func expandHome(p string) string {
 }
 
 func (s *Spec) defaults() {
-	s.Kube.Kubeconfig = expandHome(s.Kube.Kubeconfig)
-	s.Remote.Ansible.Inventory = expandHome(s.Remote.Ansible.Inventory)
+	s.Kube.Kubeconfig = ExpandHome(s.Kube.Kubeconfig)
+	s.Remote.Ansible.Inventory = ExpandHome(s.Remote.Ansible.Inventory)
 	if s.Kube.Namespace == "" {
 		s.Kube.Namespace = "kube-system"
 	}
