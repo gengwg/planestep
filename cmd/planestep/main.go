@@ -174,10 +174,10 @@ func runMeasure(ctx context.Context, eng *rollout.Engine, s *spec.Spec, from, to
 	if asJSON {
 		b, _ := json.MarshalIndent(res, "", "  ")
 		fmt.Println(string(b))
-		return nil
+		return res.Failed()
 	}
 	fmt.Print(res.Markdown(s.Measure.Top))
-	return nil
+	return res.Failed()
 }
 
 func exit(err error) {

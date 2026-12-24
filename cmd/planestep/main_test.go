@@ -154,6 +154,21 @@ func TestRepairWithEditedSpec(t *testing.T) {
 	}
 }
 
+func TestMeasureReportsHostsItCouldNotRead(t *testing.T) {
+	c := newCluster(t)
+	s := c.write("spec.yaml", "members: {nodes: [cp-a, cp-b, cp-c]}\n"+fmt.Sprintf(cliSpec, `maxbackup`))
+	for _, n := range []string{"cp-a", "cp-b", "cp-c"} {
+		c.write(n+"/audit.log", `{"user":{"username":"alice"},"stageTimestamp":"2026-01-01T00:30:00.000000Z"}`+"\n")
+	}
+	args := []string{"measure", "-f", s, "--from", "2026-01-01T00:00:00Z", "--to", "2026-01-01T01:00:00Z"}
+	c.run(0, args...)
+	c.write("cp-b/down", "")
+	if out := c.run(1, args...); !strings.Contains(out, "| total of 2 of 3 members | 2 |") || !strings.Contains(out, "cp-b") {
+		t.Fatal(out)
+	}
+	c.run(1, append(args, "--json")...)
+}
+
 func TestLeaseBelongsToOneRun(t *testing.T) {
 	c := newCluster(t)
 	s := c.write("spec.yaml", fmt.Sprintf(cliSpec, `audit-log-maxbackup, etcd-certfile`))

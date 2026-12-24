@@ -156,9 +156,11 @@ end-to-end test runs. Fields:
 
 `planestep measure` counts audit events per member over a window, by user, with
 `awk` on the node (logs never leave the host). It finds the log and its rotated
-copies from the apiserver's `--audit-log-path`, and reads the `--audit-log-max*` flags
+copies, gzipped or not, from the apiserver's `--audit-log-path`, and reads the `--audit-log-max*` flags
 to estimate retention: `(maxbackup+1) x maxsize`, capped by `maxage`; a zero
-`maxbackup` or `maxsize` means no file limit, so only `maxage` bounds it. `--settled` picks the first whole hour after the run finished, which avoids
+`maxbackup` or `maxsize` means no file limit, so only `maxage` bounds it. If the start
+of the window has already rotated out it warns and bases the rates on what is left. A
+host or log it cannot read is reported, left out of the total, and makes it exit 1. `--settled` picks the first whole hour after the run finished, which avoids
 the burst of a fresh apiserver.
 
 ## Tests
