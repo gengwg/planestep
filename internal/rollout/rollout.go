@@ -913,13 +913,15 @@ func (e *Engine) waitRestart(ctx context.Context, component, node string, since 
 	}
 }
 
-// watch samples node readiness and the lease holder until the returned func is called.
-func (e *Engine) watch(ctx context.Context) func() []journal.WatchSample {
-	ctx, cancel := context.WithCancel(ctx)
+// watch samples node readiness and the lease holder until the returned func is
+// called. The first sample is taken before it returns and the last one on stop, so an
+// apply shorter than the interval still has a before and an after.
+func (e *Engine) watch(parent context.Context) func() []journal.WatchSample {
+	ctx, cancel := context.WithCancel(parent)
 	var mu sync.Mutex
 	var samples []journal.WatchSample
 	done := make(chan struct{})
-	sample := func() {
+	sample := func(ctx context.Context) {
 		s := journal.WatchSample{At: e.opt.Now().UTC()}
 		ns, err := e.kube.Nodes(ctx, "")
 		if err != nil {
@@ -931,29 +933,30 @@ func (e *Engine) watch(ctx context.Context) func() []journal.WatchSample {
 			s.LeaseHolder, _ = e.kube.LeaseHolder(ctx, *e.s.Members.LeaseLast)
 		}
 		if ctx.Err() != nil {
-			return // cut short by stop, not a real reading
+			return // cut short, not a real reading
 		}
 		mu.Lock()
 		samples = append(samples, s)
 		mu.Unlock()
 	}
+	sample(ctx)
 	go func() {
 		defer close(done)
 		t := time.NewTicker(e.s.Watch.Interval.Duration)
 		defer t.Stop()
-		sample()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				sample()
+				sample(ctx)
 			}
 		}
 	}()
 	return func() []journal.WatchSample {
 		cancel()
 		<-done
+		sample(parent)
 		mu.Lock()
 		defer mu.Unlock()
 		return samples
@@ -961,15 +964,13 @@ func (e *Engine) watch(ctx context.Context) func() []journal.WatchSample {
 }
 
 // watchVerdict returns the nodes that went NotReady during the watch, against the
-// watch's own first good sample (falling back to the run's start), plus a note for
-// the log. Unreadable samples go in the note only: they are not a node failure.
+// watch's own first sample (the run's start if that one was unreadable: a later sample
+// may already show the damage), plus a note for the log. Unreadable samples go in the
+// note only: they are not a node failure.
 func watchVerdict(before kube.NodeSummary, samples []journal.WatchSample) ([]string, string) {
 	base := before.NotReadyNames
-	for _, s := range samples {
-		if s.Err == "" {
-			base = s.Nodes.NotReadyNames
-			break
-		}
+	if len(samples) > 0 && samples[0].Err == "" {
+		base = samples[0].Nodes.NotReadyNames
 	}
 	was := map[string]bool{}
 	for _, n := range base {

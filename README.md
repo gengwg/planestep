@@ -75,9 +75,10 @@ For each member, in order:
    file times), so a process that started before the final config landed does not
    count. A change that leaves the manifest identical, like a policy-only edit, still
    has to show a fresh process. Then the step 3 health check runs again on all members.
-8. **Watch** (watched members): node readiness and the lease holder sampled during
-   the apply, so the report shows whether anything flapped. With
-   `watch.failOnNotReady`, a node that went NotReady fails the member.
+8. **Watch** (watched members): node readiness and the lease holder sampled before
+   the apply, every `watch.interval` during it and once at the end, so the report shows
+   whether anything flapped. With `watch.failOnNotReady`, a node that went NotReady
+   fails the member.
 9. **Hold** before the next member: `exit` (stop with code 3; rerun to continue),
    `prompt`, `command` (exit 0 continues; wire it to an approval, a ticket or a
    chat message; it gets `PLANESTEP_RUN`, `PLANESTEP_PREV` and `PLANESTEP_NEXT` in

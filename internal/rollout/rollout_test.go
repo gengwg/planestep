@@ -14,6 +14,7 @@ import (
 
 	"github.com/gengwg/planestep/internal/execx"
 	"github.com/gengwg/planestep/internal/journal"
+	"github.com/gengwg/planestep/internal/kube"
 	"github.com/gengwg/planestep/internal/report"
 	"github.com/gengwg/planestep/internal/spec"
 )
@@ -519,11 +520,24 @@ func TestWatchFailOnNotReady(t *testing.T) {
 		}
 		return edit(host, path, c)
 	}
+	// An apply shorter than the interval: only the samples before and after it count.
 	y := specYAML("hold: {mode: none}\n")
-	y = strings.Replace(y, "watch: {interval: 10ms}", "watch: {interval: 1ms, failOnNotReady: true}", 1)
+	y = strings.Replace(y, "watch: {interval: 10ms}", "watch: {interval: 1h, failOnNotReady: true}", 1)
 	err := engine(t, sm, y, t.TempDir()).Run(context.Background())
 	if Code(err) != ExitGate || !strings.Contains(err.Error(), "gpu-1") {
 		t.Fatalf("a worker going NotReady during the watched member must fail it: %v", err)
+	}
+}
+
+func TestWatchVerdictUnreadableBaseline(t *testing.T) {
+	down := kube.NodeSummary{NotReady: 1, NotReadyNames: []string{"gpu-1"}}
+	went, _ := watchVerdict(kube.NodeSummary{}, []journal.WatchSample{{Err: "refused"}, {Nodes: down}})
+	if strings.Join(went, ",") != "gpu-1" {
+		t.Fatalf("a sample taken during the apply is not a baseline: %v", went)
+	}
+	went, _ = watchVerdict(kube.NodeSummary{}, []journal.WatchSample{{Nodes: down}, {Nodes: down}})
+	if len(went) != 0 {
+		t.Fatalf("a node already NotReady before the apply did not go NotReady: %v", went)
 	}
 }
 
