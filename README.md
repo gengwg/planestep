@@ -51,8 +51,9 @@ For the whole run:
 1. **Preflight** (read-only): the API is ready; every member's node is Ready; every
    component in `expect.restart` is Ready on every member; each file in the gate is
    readable (one the spec lists as `allowed` or `required` may not exist yet; `plan`
-   says so); `count.before` holds on every member; with Ansible, each member's host
-   resolves to exactly one inventory host. With `members.leaseLast` set, the lease
+   says so, and the gate refuses it if the apply does not create it); `count.before`
+   holds on every member; with Ansible, each member's host resolves to exactly one
+   inventory host. With `members.leaseLast` set, the lease
    holder (a kube-vip VIP, say) is ordered last, and preflight refuses a lease that is
    missing or held by a name that is not a member.
 2. **Prepare**, once (optional): for example, refresh Kubespray's fact cache.

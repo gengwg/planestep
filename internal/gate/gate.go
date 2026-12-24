@@ -113,6 +113,10 @@ func CheckIn(fe *spec.FileExpect, before, after map[string]string) FileResult {
 		}
 	default:
 		r.Missing = true
+		// Most likely a mistyped path: the file that did change was never looked at.
+		if fe.Change == spec.ChangeAllowed {
+			r.Problems = []string{"does not exist before or after the apply; correct the path or take it out"}
+		}
 	}
 	r.Changed = had || has
 	if !has {

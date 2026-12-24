@@ -331,12 +331,19 @@ func TestNewManifest(t *testing.T) {
 	t.Run("allowed and never created", func(t *testing.T) {
 		c := newCluster(t)
 		s := c.write("spec.yaml", list("change: allowed")+"hold: {mode: none}\n")
-		if out := c.run(0, "run", "-f", s); !strings.Contains(out, extra+": still does not exist") {
+		if out := c.run(2, "run", "-f", s); !strings.Contains(out, extra+": does not exist before or after the apply") {
 			t.Fatal(out)
+		}
+		runs, _ := filepath.Glob(filepath.Join(c.dir, ".planestep", "*.json"))
+		if len(runs) != 1 {
+			t.Fatal(runs)
 		}
 		if out := c.run(0, "report", "-f", s); strings.Contains(out, "did not exist before") {
 			t.Fatalf("nothing to remove:\n%s", out)
 		}
+		// Take the wrong path out of the spec and the same run goes on.
+		c.write("spec.yaml", base+"hold: {mode: none}\n")
+		c.run(0, "run", "-f", s, "--resume", strings.TrimSuffix(filepath.Base(runs[0]), ".json"))
 	})
 	t.Run("a line that is not allowed", func(t *testing.T) {
 		c := newCluster(t)
