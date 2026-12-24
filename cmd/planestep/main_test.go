@@ -394,6 +394,41 @@ func TestNewManifest(t *testing.T) {
 			t.Fatal(out)
 		}
 	})
+	for name, stop := range map[string]string{"fails": "exit 1", "is interrupted": "kill -INT $(ps -o ppid= -p $$); sleep 5"} {
+		t.Run("not listed, and the apply "+name, func(t *testing.T) {
+			c := newCluster(t)
+			c.write("hook", create+"; "+stop)
+			s := c.write("spec.yaml", base)
+			if out := c.run(1, "run", "-f", s); !strings.Contains(out, extra+" did not exist before: to roll back, remove it") {
+				t.Fatalf("no gate ran, but it is there and has no snapshot:\n%s", out)
+			}
+			if out := c.run(0, "report", "-f", s); !strings.Contains(out, "`"+extra+"` did not exist before on cp-a.") {
+				t.Fatal(out)
+			}
+		})
+	}
+	t.Run("the apply fails and the host is gone", func(t *testing.T) {
+		c := newCluster(t)
+		c.write("hook", create+`; : > "$FAKE/$1/down"; exit 1`)
+		if out := c.run(1, "run", "-f", c.write("spec.yaml", base)); !strings.Contains(out, "apply failed") || !strings.Contains(out, "could not check /etc/kubernetes/manifests for new files") {
+			t.Fatal(out)
+		}
+	})
+	t.Run("a new file elsewhere, first listed on resume", func(t *testing.T) {
+		const conf = "/etc/kubernetes/admission.yaml"
+		c := newCluster(t)
+		c.write("hook", `echo x > "$M/../admission.yaml"; exit 1`)
+		s := c.write("spec.yaml", base)
+		m := regexp.MustCompile(`run (\S+) \(`).FindStringSubmatch(c.run(1, "run", "-f", s))
+		c.write("hook", `echo x > "$M/../admission.yaml"`)
+		c.write("spec.yaml", strings.Replace(list("change: required"), extra, conf, 1)+"hold: {mode: none}\n")
+		pre := "/root/planestep-" + m[1] + "/etc_kubernetes_admission.yaml.pre"
+		if out := c.run(2, "run", "-f", s, "--resume", m[1]); !strings.Contains(out, pre) || !strings.Contains(out, "or an empty file if there was none") {
+			t.Fatalf("there is no original to put there:\n%s", out)
+		}
+		c.write("cp-a"+pre, "")
+		c.run(0, "run", "-f", s, "--resume", m[1])
+	})
 	t.Run("left by another run", func(t *testing.T) {
 		c := newCluster(t)
 		c.write("cp-a/root/fixed/etc_kubernetes_manifests_extra.yaml.pre", "kind: Old\n")
