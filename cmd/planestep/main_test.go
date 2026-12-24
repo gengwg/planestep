@@ -293,3 +293,162 @@ func TestLeaseKeptWhilePartWay(t *testing.T) {
 		})
 	}
 }
+
+// Creating a static pod is a change like any other: declared, it rolls out; undeclared,
+// it is refused, and the report says there is nothing to copy back.
+func TestNewManifest(t *testing.T) {
+	const extra = "/etc/kubernetes/manifests/extra.yaml"
+	base := fmt.Sprintf(cliSpec, `audit-log-maxbackup, etcd-certfile`)
+	list := func(change string) string {
+		return strings.Replace(base, "  restart:", "    - path: "+extra+"\n      "+change+"\n  restart:", 1)
+	}
+	const create = `printf 'kind: Pod\nname: extra\n' > "$M/extra.yaml"`
+
+	for name, change := range map[string]string{
+		"required": "change: required",
+		"allowed":  "change: allowed",
+		"by line":  "change: required\n      allow: ['^kind: Pod$', '^name: ']\n      count: {pattern: Pod, before: 0, after: 1}",
+	} {
+		t.Run("listed, "+name, func(t *testing.T) {
+			c := newCluster(t)
+			s := c.write("spec.yaml", list(change)+"hold: {mode: none}\n")
+			if out := c.run(0, "plan", "-f", s); !strings.Contains(out, "cp-b: "+extra+" does not exist yet") {
+				t.Fatalf("a mistyped path must show:\n%s", out)
+			}
+			c.write("hook", create)
+			c.run(0, "run", "-f", s)
+			if out := c.run(0, "report", "-f", s); strings.Count(out, extra+": created, +2/-0 lines") != 3 {
+				t.Fatal(out)
+			}
+		})
+	}
+	t.Run("required but never created", func(t *testing.T) {
+		c := newCluster(t)
+		if out := c.run(2, "run", "-f", c.write("spec.yaml", list("change: required"))); !strings.Contains(out, "a change was required") {
+			t.Fatal(out)
+		}
+	})
+	t.Run("allowed and never created", func(t *testing.T) {
+		c := newCluster(t)
+		s := c.write("spec.yaml", list("change: allowed")+"hold: {mode: none}\n")
+		if out := c.run(0, "run", "-f", s); !strings.Contains(out, extra+": still does not exist") {
+			t.Fatal(out)
+		}
+		if out := c.run(0, "report", "-f", s); strings.Contains(out, "did not exist before") {
+			t.Fatalf("nothing to remove:\n%s", out)
+		}
+	})
+	t.Run("a line that is not allowed", func(t *testing.T) {
+		c := newCluster(t)
+		c.write("hook", create)
+		if out := c.run(2, "run", "-f", c.write("spec.yaml", list("change: allowed\n      allow: ['^kind']"))); !strings.Contains(out, "added line not allowed: name: extra") {
+			t.Fatal(out)
+		}
+	})
+	t.Run("listed as unchanged", func(t *testing.T) {
+		c := newCluster(t)
+		c.write("hook", create)
+		if out := c.run(2, "run", "-f", c.write("spec.yaml", list("change: unchanged"))); !strings.Contains(out, extra+": no such file") || c.read("applied") != "" {
+			t.Fatal(out)
+		}
+	})
+	t.Run("not listed, then listed", func(t *testing.T) {
+		c := newCluster(t)
+		c.write("hook", create)
+		s := c.write("spec.yaml", base)
+		out := c.run(2, "run", "-f", s)
+		if !strings.Contains(out, extra+": created but expected unchanged") || !strings.Contains(out, extra+" did not exist before: to roll back, remove it") {
+			t.Fatal(out)
+		}
+		if out := c.run(0, "report", "-f", s); !strings.Contains(out, "did not exist before: to roll back, remove it") {
+			t.Fatal(out)
+		}
+		m := regexp.MustCompile(`run (\S+) \(`).FindStringSubmatch(out)
+		c.write("spec.yaml", list("change: unchanged"))
+		c.run(2, "run", "-f", s, "--resume", m[1])
+		c.write("spec.yaml", list("change: required")+"hold: {mode: none}\n")
+		c.run(0, "run", "-f", s, "--resume", m[1])
+		if out := c.run(0, "report", "-f", s); strings.Count(out, extra+": created") != 3 {
+			t.Fatalf("on cp-a too the file is new, though it is there by now:\n%s", out)
+		}
+	})
+	t.Run("a new file elsewhere, created before the resume", func(t *testing.T) {
+		const conf = "/etc/kubernetes/admission.yaml"
+		c := newCluster(t)
+		c.write("hook", `echo x > "$M/../admission.yaml"; exit 1`)
+		s := c.write("spec.yaml", strings.Replace(list("change: required"), extra, conf, 1)+"hold: {mode: none}\n")
+		c.run(1, "run", "-f", s)
+		if out := c.run(0, "report", "-f", s); !strings.Contains(out, conf+"` did not exist before on cp-a") {
+			t.Fatalf("a failed apply may have created it:\n%s", out)
+		}
+		c.write("hook", `echo x > "$M/../admission.yaml"`)
+		c.run(0, "run", "-f", s, "--retry-failed")
+		if out := c.run(0, "report", "-f", s); strings.Count(out, conf+": created") != 3 {
+			t.Fatal(out)
+		}
+	})
+	t.Run("left by another run", func(t *testing.T) {
+		c := newCluster(t)
+		c.write("cp-a/root/fixed/etc_kubernetes_manifests_extra.yaml.pre", "kind: Old\n")
+		c.write("hook", create)
+		s := c.write("spec.yaml", list("change: required")+"snapshotDir: /root/fixed\n")
+		if out := c.run(1, "run", "-f", s); !strings.Contains(out, "another run") || c.read("applied") != "" {
+			t.Fatal(out)
+		}
+	})
+}
+
+func TestRemovedManifestIsAGateRefusal(t *testing.T) {
+	const etcd = "/etc/kubernetes/manifests/etcd.yaml"
+	for name, listed := range map[string]string{"not listed": "", "allowed": "    - path: " + etcd + "\n      change: allowed\n"} {
+		t.Run(name, func(t *testing.T) {
+			c := newCluster(t)
+			c.write("hook", `rm "$M/etcd.yaml"`)
+			s := c.write("spec.yaml", strings.Replace(fmt.Sprintf(cliSpec, `audit-log-maxbackup, etcd-certfile`), "  restart:", listed+"  restart:", 1))
+			if out := c.run(2, "run", "-f", s); !strings.Contains(out, etcd+": removed by the apply") || !strings.Contains(out, "Snapshots of the originals are in") {
+				t.Fatal(out)
+			}
+			if out := c.run(0, "report", "-f", s); !strings.Contains(out, etcd+": removed") {
+				t.Fatal(out)
+			}
+		})
+	}
+}
+
+// A member the previous version left part-way has a snapshot clock but no list of files,
+// and snapshots of the listed files only.
+func TestResumeRunOfOlderVersion(t *testing.T) {
+	for _, state := range []string{"running", "failed"} {
+		t.Run(state, func(t *testing.T) {
+			c := newCluster(t)
+			s := c.write("spec.yaml", fmt.Sprintf(cliSpec, `audit-log-maxbackup, etcd-certfile`)+"hold: {mode: none}\n")
+			c.write("hook", "exit 1")
+			c.run(1, "run", "-f", s)
+			os.Remove(filepath.Join(c.dir, "hook"))
+			runs, _ := filepath.Glob(filepath.Join(c.dir, ".planestep", "*.json"))
+			b, _ := os.ReadFile(runs[0])
+			var j map[string]any
+			if err := json.Unmarshal(b, &j); err != nil {
+				t.Fatal(err)
+			}
+			delete(j, "cluster")
+			m := j["members"].([]any)[0].(map[string]any)
+			delete(m, "files")
+			m["state"] = state
+			b, _ = json.Marshal(j)
+			os.WriteFile(runs[0], b, 0o600)
+			snaps := filepath.Join(c.dir, "cp-a", "root", strings.TrimSuffix("planestep-"+filepath.Base(runs[0]), ".json"))
+			if err := os.Remove(filepath.Join(snaps, "etc_kubernetes_manifests_etcd.yaml.pre")); err != nil {
+				t.Fatal(err)
+			}
+			args := []string{"run", "-f", s}
+			if state == "failed" {
+				args = append(args, "--retry-failed")
+			}
+			out := c.run(0, args...)
+			if !strings.Contains(out, "older version") || strings.Contains(out, "etcd.yaml differs") || strings.Count(out, "etcd.yaml: unchanged") != 2 {
+				t.Fatalf("cp-a: listed files only, and say so; the rest in full:\n%s", out)
+			}
+		})
+	}
+}

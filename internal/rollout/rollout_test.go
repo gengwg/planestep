@@ -120,6 +120,10 @@ func (s *sim) run(c execx.Cmd) (execx.Result, error) {
 		switch {
 		case strings.Contains(script, "NODECLOCK"):
 			for _, m := range copyRe.FindAllStringSubmatch(script, -1) {
+				if _, have := s.files[host][m[1]]; !have {
+					fmt.Fprintln(&out, "ABSENT "+m[1])
+					continue
+				}
 				if old, have := s.files[host][m[2]]; have && old != s.files[host][m[1]] {
 					return execx.Result{Stdout: []byte(host + " | FAILED | rc=3 >>\nSTALE_SNAPSHOT " + m[2] + "\n")}, fmt.Errorf("rc 3")
 				}
@@ -137,7 +141,8 @@ func (s *sim) run(c execx.Cmd) (execx.Result, error) {
 			for _, m := range fileRe.FindAllStringSubmatch(script, -1) {
 				c, have := s.files[host][m[1]]
 				if !have {
-					return execx.Result{Stdout: []byte(host + " | FAILED | rc=1 >>\nno such file " + m[1] + "\n")}, fmt.Errorf("rc 1")
+					fmt.Fprintln(&out, "==ABSENT "+m[1])
+					continue
 				}
 				fmt.Fprintf(&out, "==FILE %s\n==MTIME %d\n%s\n==END\n", m[1], s.mtimes[host+m[1]].Unix(), base64.StdEncoding.EncodeToString([]byte(c)))
 			}
@@ -305,8 +310,8 @@ func TestUnlistedManifestIsUnchanged(t *testing.T) {
 		want  string
 	}{
 		"edited":  {func(f map[string]string) { f[etcdPath] = strings.Replace(f[etcdPath], "2147483648", "8589934592", 1) }, etcdPath + ": changed but expected unchanged"},
-		"added":   {func(f map[string]string) { f[extra] = "kind: Pod\n" }, extra + ": changed but expected unchanged"},
-		"removed": {func(f map[string]string) { delete(f, etcdPath) }, "no such file " + etcdPath},
+		"added":   {func(f map[string]string) { f[extra] = "kind: Pod\n" }, extra + ": created but expected unchanged"},
+		"removed": {func(f map[string]string) { delete(f, etcdPath) }, etcdPath + ": removed by the apply"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			sm, state := newSim(), t.TempDir()
@@ -332,8 +337,7 @@ func TestUnlistedManifestIsUnchanged(t *testing.T) {
 	}
 }
 
-// A member started by a version that did not record its files has no copy of the
-// unlisted manifests: say so rather than take the current ones for the originals.
+// A lost original is named, rather than the current file taken for it.
 func TestMissingOriginalRefused(t *testing.T) {
 	sm, state := newSim(), t.TempDir()
 	edit := sm.applyEdit
@@ -344,10 +348,6 @@ func TestMissingOriginalRefused(t *testing.T) {
 	}
 	j, err := engine(t, sm, y, state).Journal()
 	if err != nil {
-		t.Fatal(err)
-	}
-	j.Members[0].Files = nil
-	if err := j.Save(); err != nil {
 		t.Fatal(err)
 	}
 	orig := j.SnapshotDir + "/" + snapName(etcdPath)
@@ -850,7 +850,7 @@ func TestSnapshotScript(t *testing.T) {
 	e := engine(t, newSim(), specYAML(""), t.TempDir())
 	e.rem = shRemote{}
 	snap := func(fresh bool) error {
-		_, err := e.snapshot(context.Background(), "cp-a", snaps, []string{file}, fresh)
+		_, _, err := e.snapshot(context.Background(), "cp-a", snaps, []string{file}, fresh)
 		return err
 	}
 	write(file, "original\n")
@@ -876,7 +876,7 @@ func TestSnapshotScript(t *testing.T) {
 	if _, err := os.Stat(copyOf); err == nil {
 		t.Fatal("a retry must never record the changed file as the original")
 	}
-	if _, err := e.readFiles(context.Background(), "cp-a", []string{file, copyOf}); err == nil || !strings.Contains(err.Error(), "no such file: "+copyOf) {
+	if _, err := e.readSnapshot(context.Background(), "cp-a", snaps, &journal.Member{}, []string{file}); err == nil || !strings.Contains(err.Error(), copyOf) {
 		t.Fatalf("a missing original must be named: %v", err)
 	}
 }
@@ -1092,5 +1092,28 @@ func TestBeforeMemberHoldsAndOnEventSeesProgress(t *testing.T) {
 	}
 	if err := New(s, &execx.Fake{Fn: sm.run}, opt).Run(context.Background()); err != nil || len(sm.applied) != 3 {
 		t.Fatalf("resume: %v %v", err, sm.applied)
+	}
+}
+
+// Only the snapshot's full listing of the manifests proves that a file it does not
+// mention was not there.
+func TestAbsentBefore(t *testing.T) {
+	const conf = "/etc/kubernetes/new.yaml"
+	m := &journal.Member{Files: []string{etcdPath, conf}, Absent: []string{conf}}
+	for p, want := range map[string]bool{
+		conf:                               true,
+		etcdPath:                           false,
+		manifestDir + "/extra.yaml":        true,
+		manifestDir + "//etcd.yaml":        false, // the same file spelled differently
+		manifestDir + "/./etcd.yaml":       false,
+		manifestDir + "/.hidden.yaml":      false, // never listed
+		"/etc/kubernetes/audit/extra.yaml": false,
+	} {
+		if got := absentBefore(m, p); got != want {
+			t.Errorf("%s: %v", p, got)
+		}
+	}
+	if absentBefore(&journal.Member{}, manifestDir+"/extra.yaml") {
+		t.Error("a member an older version started has no such listing")
 	}
 }

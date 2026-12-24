@@ -62,7 +62,8 @@ platform, and leaves the "when" to a hold hook now and to a request object later
 - **Every manifest is gated, listed or not.** Renderers touch files the operator did not
   think of, and a spec cannot list what nobody thought of. So everything in
   `/etc/kubernetes/manifests` is snapshotted and must stay as it was unless the spec
-  says otherwise. A config file elsewhere has to be listed.
+  says otherwise. A config file elsewhere has to be listed. The journal records which
+  files did not exist, because a missing copy could also be a lost original.
 - **`--resume` starts over, with the first originals.** An edited spec may change the
   apply as well as the gate, so members done under the old one are redone rather than
   trusted, and the finished run means every member passed the same spec. Only the run's
@@ -98,7 +99,9 @@ platform, and leaves the "when" to a hold hook now and to a request object later
 | failed member, rerun | refused until `--retry-failed`; the retry is checked the same way (gate against the original snapshot, restart after the last write) |
 | spec edited while a run is part-way, or another spec run | refused, exit 2, until `--resume RUN` or the journal is archived |
 | a journal in the state directory cannot be read | refused, exit 1: it may be a run that is part-way |
-| a retried member has no copy of a gated file from before the first apply | member failed before the apply; exit 1; put the original at the path named to go on |
+| a retried member has lost a copy from before the first apply | member failed before the apply; exit 1; put the original at the path named to go on |
+| a member left part-way by a version that saved only the listed files | goes on; the unlisted manifests are not checked on that member, and the log says so |
+| stopped part-way with `--lease` | the Lease is kept, so other state directories wait until the run is finished, or 2h |
 | a second run while one is active | refused by the state-directory lock |
 
 ## Self-service (Stage 2)

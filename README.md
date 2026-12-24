@@ -50,7 +50,8 @@ For the whole run:
 
 1. **Preflight** (read-only): the API is ready; every member's node is Ready; every
    component in `expect.restart` is Ready on every member; each file in the gate is
-   readable; `count.before` holds on every member; with Ansible, each member's host
+   readable (one the spec lists as `allowed` or `required` may not exist yet; `plan`
+   says so); `count.before` holds on every member; with Ansible, each member's host
    resolves to exactly one inventory host. With `members.leaseLast` set, the lease
    holder (a kube-vip VIP, say) is ordered last, and preflight refuses a lease that is
    missing or held by a name that is not a member.
@@ -73,7 +74,9 @@ For each member, in order:
    `allowed`/`required` files may only change lines matching `allow`, or any line when
    `allow` is empty (`plan` says so); optional `sha256` and line `count` checks. A
    manifest the spec does not list must not change, appear or go away. Other files the
-   spec does not list are not checked.
+   spec does not list are not checked, except those an earlier spec of the same run
+   listed. A file that did not exist counts as empty before the apply, so a change can
+   add a static pod if the spec lists its manifest. No gated file may be removed.
 7. **Restart check**: each component in `expect.restart` must be Ready with a start
    time at or after the last write to any changed file (node clock against node
    file times), so a process that started before the final config landed does not
@@ -101,7 +104,8 @@ already changed for the originals. There are two ways on:
 - `planestep run -f SPEC --resume RUN` goes on with that run under the edited spec (say,
   with a wider `allow`). Every member is done again from the first, against the
   originals the run saved, and the report notes the edit. Plain reruns continue from
-  there. `plan` takes `--resume` too.
+  there. `plan` takes `--resume` too. Preflight runs again, so restore a member whose
+  apiserver is down from its snapshots first.
 - If you rolled the members back or finished by hand, move the run's journal
   (`<state>/RUN.json`) to `<state>/archive/`.
 
@@ -127,7 +131,9 @@ group, so no stray `ansible-playbook` keeps working on the node.
   journal, logs and lock.
 - Undeclared change stops the run before the next member, with the original files in
   the snapshot directory. Rollback is copying them back (`cat x.pre > x`, which the
-  kubelet picks up for manifests), then archiving the run's journal.
+  kubelet picks up for manifests), removing the files that did not exist before (the
+  refusal and the report name them; they have no `.pre`), then archiving the run's
+  journal and, with `--lease`, [freeing the Lease](#self-service).
 - Refuses single-member control planes.
 - Reads with `kubectl` and Ansible ad hoc or SSH; no agent on the nodes, nothing
   installed.
@@ -149,7 +155,7 @@ end-to-end test runs. Fields:
 | `prepare` | run once before the first member |
 | `apply` | the change for one member; `{{host}}`, `{{node}}`, `{{run}}` are expanded |
 | `expect.files[]` | `path`, `change` (unchanged/allowed/required), `allow` (regexps; without it any line may change), `sha256`, `count`. Manifests not listed count as `unchanged` |
-| `expect.restart` | static-pod components that must restart, e.g. `kube-apiserver` |
+| `expect.restart` | static-pod components that must restart, e.g. `kube-apiserver`. They must be running before the apply, so do not list a pod the change adds |
 | `hold.mode` | `exit` (default), `prompt`, `command`, `none` |
 | `watch.nodes` | `last` (default), `all`, or node names |
 | `hooks.event` | gets one JSON object per event on stdin |

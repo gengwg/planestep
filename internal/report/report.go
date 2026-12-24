@@ -50,6 +50,24 @@ func Markdown(j *journal.Journal) string {
 		}
 		fmt.Fprintf(&b, "| %d | %s | %s | %s | %s | %s |\n", i+1, m.Node, m.State, fin, strings.Join(rs, ", "), g)
 	}
+	created := map[string][]string{}
+	for _, m := range j.Members {
+		paths := m.Absent // an apply that stopped before the gate may have created them
+		if m.Gate != nil {
+			paths = m.Gate.Created()
+		}
+		for _, p := range paths {
+			created[p] = append(created[p], m.Node)
+		}
+	}
+	paths := make([]string, 0, len(created))
+	for p := range created {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		fmt.Fprintf(&b, "\n`%s` did not exist before on %s. The snapshots have no copy: to roll back, remove it.\n", p, strings.Join(created[p], ", "))
+	}
 	for _, m := range j.Members {
 		if len(m.Watch) == 0 {
 			continue

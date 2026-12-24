@@ -133,3 +133,28 @@ func TestSummaryAndOK(t *testing.T) {
 		t.Fatalf("summary %q", sum)
 	}
 }
+
+func TestCheckInMissingFiles(t *testing.T) {
+	none, empty, pod := map[string]string{}, map[string]string{"/x": ""}, map[string]string{"/x": "kind: Pod\n"}
+	for _, tc := range []struct {
+		change        string
+		before, after map[string]string
+		problem       string
+	}{
+		{spec.ChangeAllowed, none, pod, ""},
+		{spec.ChangeRequired, none, pod, ""},
+		{spec.ChangeUnchanged, none, pod, "created but expected unchanged"},
+		{spec.ChangeUnchanged, none, empty, "created but expected unchanged"},
+		{spec.ChangeAllowed, none, none, ""},
+		{spec.ChangeRequired, none, none, "a change was required"},
+		{spec.ChangeUnchanged, pod, none, "removed"},
+		{spec.ChangeAllowed, pod, none, "removed"},
+		{spec.ChangeAllowed, empty, none, "removed"},
+	} {
+		r := CheckIn(&spec.FileExpect{Path: "/x", Change: tc.change}, tc.before, tc.after)
+		got := strings.Join(r.Problems, "; ")
+		if (tc.problem == "") != (got == "") || !strings.Contains(got, tc.problem) {
+			t.Errorf("%s %v -> %v: %q, want %q", tc.change, tc.before, tc.after, got, tc.problem)
+		}
+	}
+}

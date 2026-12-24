@@ -16,6 +16,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -193,6 +194,7 @@ type Preflight struct {
 	LeaseHolder string
 	Nodes       kube.NodeSummary
 	Problems    []string
+	Notes       []string
 }
 
 // Check runs the read-only preflight. Problems are returned, not an error, so plan
@@ -292,7 +294,7 @@ func (e *Engine) Check(ctx context.Context, j *journal.Journal) (*Preflight, err
 		}
 		var files map[string]string
 		if saved[m] {
-			files, err = e.readSnapshot(ctx, p.Hosts[m], j.SnapshotDir, e.paths())
+			files, err = e.readSnapshot(ctx, p.Hosts[m], j.SnapshotDir, j.Member(m), e.paths())
 		} else {
 			files, err = e.readFiles(ctx, p.Hosts[m], e.paths())
 		}
@@ -302,6 +304,15 @@ func (e *Engine) Check(ctx context.Context, j *journal.Journal) (*Preflight, err
 		}
 		for i := range e.s.Expect.Files {
 			fe := &e.s.Expect.Files[i]
+			if _, ok := files[fe.Path]; !ok {
+				if fe.Change == spec.ChangeUnchanged {
+					p.Problems = append(p.Problems, m+": "+fe.Path+": no such file before the apply; if the apply creates it, list it as required")
+					continue
+				}
+				if !saved[m] {
+					p.Notes = append(p.Notes, m+": "+fe.Path+" does not exist yet")
+				}
+			}
 			for _, pr := range gate.CheckBefore(fe, files[fe.Path]) {
 				p.Problems = append(p.Problems, m+": "+fe.Path+": "+pr)
 			}
@@ -357,7 +368,8 @@ func union(a, b []string) []string {
 	return out
 }
 
-// readFiles reads whole files from a host, base64-encoded in transit so bytes survive.
+// readFiles reads whole files from a host, base64-encoded in transit so bytes survive. A
+// file that does not exist is left out of the result.
 func (e *Engine) readFiles(ctx context.Context, host string, paths []string) (map[string]string, error) {
 	f, _, err := e.readFilesMeta(ctx, host, paths)
 	return f, err
@@ -368,11 +380,9 @@ func (e *Engine) readFilesMeta(ctx context.Context, host string, paths []string)
 	var b strings.Builder
 	b.WriteString("set -eu\n")
 	for _, p := range paths {
-		fmt.Fprintf(&b, "[ -e %s ] || { echo %s >&2; exit 3; }\n", remote.Quote(p), remote.Quote("no such file: "+p))
-	}
-	for _, p := range paths {
 		q := remote.Quote(p)
-		fmt.Fprintf(&b, "printf '==FILE %%s\\n' %s; printf '==MTIME %%s\\n' \"$(stat -c %%Y %s)\"; base64 -w0 %s 2>/dev/null; printf '\\n==END\\n'\n", q, q, q)
+		fmt.Fprintf(&b, "if [ -e %s ]; then printf '==FILE %%s\\n' %s; printf '==MTIME %%s\\n' \"$(stat -c %%Y %s)\"; base64 -w0 %s 2>/dev/null; printf '\\n==END\\n'; else echo %s; fi\n",
+			q, q, q, q, remote.Quote("==ABSENT "+p))
 	}
 	out, err := e.rem.Shell(ctx, host, b.String())
 	if err != nil {
@@ -382,7 +392,7 @@ func (e *Engine) readFilesMeta(ctx context.Context, host string, paths []string)
 }
 
 func parseFiles(out string, want []string) (map[string]string, map[string]time.Time, error) {
-	files, mtimes := map[string]string{}, map[string]time.Time{}
+	files, mtimes, absent := map[string]string{}, map[string]time.Time{}, map[string]bool{}
 	sc := bufio.NewScanner(strings.NewReader(out))
 	sc.Buffer(make([]byte, 64*1024*1024), 64*1024*1024)
 	cur, body := "", ""
@@ -390,6 +400,8 @@ func parseFiles(out string, want []string) (map[string]string, map[string]time.T
 		// raw over SSH runs with a tty: lines end in \r\n.
 		l := strings.TrimRight(sc.Text(), "\r")
 		switch {
+		case strings.HasPrefix(l, "==ABSENT "):
+			absent[strings.TrimPrefix(l, "==ABSENT ")] = true
 		case strings.HasPrefix(l, "==FILE "):
 			cur, body = strings.TrimPrefix(l, "==FILE "), ""
 		case strings.HasPrefix(l, "==MTIME ") && cur != "":
@@ -411,7 +423,7 @@ func parseFiles(out string, want []string) (map[string]string, map[string]time.T
 		return nil, nil, fmt.Errorf("read remote output: %w", err)
 	}
 	for _, p := range want {
-		if _, ok := files[p]; !ok {
+		if _, ok := files[p]; !ok && !absent[p] {
 			return nil, nil, fmt.Errorf("could not read %s", p)
 		}
 	}
@@ -427,29 +439,36 @@ func snapName(p string) string {
 // node time, and when fresh first copies each path. fresh means this run has no
 // snapshot of the member yet, so nothing was applied to it: a copy that differs from
 // the file is another run's and is refused. Later attempts never copy, because the
-// files may already carry the change.
-func (e *Engine) snapshot(ctx context.Context, host, dir string, paths []string, fresh bool) (time.Time, error) {
+// files may already carry the change. absent lists the paths that do not exist yet,
+// which only a file the spec lets change may do.
+func (e *Engine) snapshot(ctx context.Context, host, dir string, paths []string, fresh bool) (clock time.Time, absent []string, err error) {
+	mayBeNew := map[string]bool{}
+	for _, f := range e.s.Expect.Files {
+		mayBeNew[f.Path] = f.Change != spec.ChangeUnchanged
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "set -eu\nD=%s\nmkdir -p \"$D\"\nchmod 700 \"$D\"\n", remote.Quote(dir))
 	for _, p := range paths {
 		d := dir + "/" + snapName(p)
 		qp, qd, tmp := remote.Quote(p), remote.Quote(d), remote.Quote(d+".tmp")
 		if fresh {
-			fmt.Fprintf(&b, "if [ ! -e %s ]; then cp -p %s %s; mv %s %s; elif ! cmp -s %s %s; then echo %s; exit 3; fi\n",
-				qd, qp, tmp, tmp, qd, qp, qd, remote.Quote("STALE_SNAPSHOT "+d))
+			fmt.Fprintf(&b, "if [ -e %s ]; then cmp -s %s %s || { echo %s; exit 3; }\n", qd, qp, qd, remote.Quote("STALE_SNAPSHOT "+d))
+			if mayBeNew[p] {
+				fmt.Fprintf(&b, "elif [ ! -e %s ]; then echo %s\n", qp, remote.Quote("ABSENT "+p))
+			}
+			fmt.Fprintf(&b, "else cp -p %s %s; mv %s %s; fi\n", qp, tmp, tmp, qd)
 		} else {
-			fmt.Fprintf(&b, "cmp -s %s %s || echo %s\n", qp, qd, remote.Quote("CHANGED_SINCE_SNAPSHOT "+p))
+			fmt.Fprintf(&b, "[ ! -e %s ] || cmp -s %s %s || echo %s\n", qd, qp, qd, remote.Quote("CHANGED_SINCE_SNAPSHOT "+p))
 		}
 	}
 	b.WriteString("echo \"NODECLOCK $(date -u +%s)\"\n")
 	out, err := e.rem.Shell(ctx, host, b.String())
 	if strings.Contains(out, "STALE_SNAPSHOT ") {
-		return time.Time{}, fmt.Errorf("%s already has a snapshot from another run in %s; move it aside, then rerun with --retry-failed", host, dir)
+		return clock, nil, fmt.Errorf("%s already has a snapshot from another run in %s; move it aside, then rerun with --retry-failed", host, dir)
 	}
 	if err != nil {
-		return time.Time{}, err
+		return clock, nil, err
 	}
-	var clock time.Time
 	for _, l := range strings.Split(out, "\n") {
 		l = strings.TrimRight(l, "\r")
 		if strings.HasPrefix(l, "NODECLOCK ") {
@@ -458,14 +477,28 @@ func (e *Engine) snapshot(ctx context.Context, host, dir string, paths []string,
 				clock = time.Unix(sec, 0).UTC()
 			}
 		}
+		if strings.HasPrefix(l, "ABSENT ") {
+			absent = append(absent, strings.TrimPrefix(l, "ABSENT "))
+		}
 		if strings.HasPrefix(l, "CHANGED_SINCE_SNAPSHOT ") {
 			e.logf("note: %s differs from its snapshot on %s (a retry after a partial apply)", strings.TrimPrefix(l, "CHANGED_SINCE_SNAPSHOT "), host)
 		}
 	}
 	if clock.IsZero() {
-		return clock, fmt.Errorf("snapshot on %s: no node clock in output", host)
+		return clock, nil, fmt.Errorf("snapshot on %s: no node clock in output", host)
 	}
-	return clock, nil
+	return clock, absent, nil
+}
+
+// absentBefore reports whether path did not exist at m's first snapshot. That snapshot
+// covered every manifest, so one it does not mention was not there, even if the spec did
+// not list it yet.
+func absentBefore(m *journal.Member, path string) bool {
+	if slices.Contains(m.Absent, path) {
+		return true
+	}
+	name := filepath.Base(path)
+	return m.Files != nil && path == manifestDir+"/"+name && !strings.HasPrefix(name, ".") && !slices.Contains(m.Files, path)
 }
 
 // Plan prints the preflight and what run would do, changing nothing.
@@ -530,6 +563,9 @@ func (e *Engine) printPlan(p *Preflight, runID string) {
 	fmt.Fprintf(w, "  every other file in %s: unchanged\n", manifestDir)
 	if len(e.s.Expect.Restart) > 0 {
 		fmt.Fprintf(w, "  must restart: %s\n", strings.Join(e.s.Expect.Restart, ", "))
+	}
+	for _, n := range p.Notes {
+		fmt.Fprintln(w, "  note: "+n)
 	}
 	if len(p.Problems) == 0 {
 		fmt.Fprintln(w, "preflight: ok")
@@ -700,7 +736,7 @@ func (e *Engine) runOnce(ctx context.Context) error {
 		for _, n := range p.Order {
 			m := &journal.Member{Node: n, Host: p.Hosts[n], State: journal.StatePending}
 			if old := j.Member(n); old != nil {
-				m.Started, m.NodeClock, m.Files = old.Started, old.NodeClock, old.Files
+				m.Started, m.NodeClock, m.Files, m.Absent = old.Started, old.NodeClock, old.Files, old.Absent
 			}
 			members = append(members, m)
 		}
@@ -900,7 +936,11 @@ func (e *Engine) member(ctx context.Context, j *journal.Journal, m *journal.Memb
 
 	fresh := m.NodeClock == nil
 	had := m.Files
-	if had == nil {
+	listedOnly := !fresh && had == nil
+	if listedOnly {
+		e.logf("note: %s was started by an older version, which saved only the files the spec lists; its other manifests are not checked", m.Node)
+	}
+	if fresh {
 		var err error
 		if had, err = e.manifests(ctx, m.Host, manifestDir); err != nil {
 			if ctx.Err() != nil {
@@ -913,7 +953,7 @@ func (e *Engine) member(ctx context.Context, j *journal.Journal, m *journal.Memb
 		}
 	}
 	paths := union(e.paths(), had)
-	clock, err := e.snapshot(ctx, m.Host, j.SnapshotDir, paths, fresh)
+	clock, absent, err := e.snapshot(ctx, m.Host, j.SnapshotDir, paths, fresh)
 	if err != nil {
 		if ctx.Err() != nil {
 			return interrupted("snapshot")
@@ -924,12 +964,12 @@ func (e *Engine) member(ctx context.Context, j *journal.Journal, m *journal.Memb
 	// write to a changed file (see restartSince). It also records that the originals
 	// are in place, so it must reach the disk before anything is applied.
 	if fresh {
-		m.NodeClock, m.Files = &clock, paths
+		m.NodeClock, m.Files, m.Absent = &clock, paths, absent
 		if err := j.Save(); err != nil {
 			return err
 		}
 	}
-	before, err := e.readSnapshot(ctx, m.Host, j.SnapshotDir, paths)
+	before, err := e.readSnapshot(ctx, m.Host, j.SnapshotDir, m, paths)
 	if err != nil {
 		if ctx.Err() != nil {
 			return interrupted("snapshot")
@@ -970,9 +1010,12 @@ func (e *Engine) member(ctx context.Context, j *journal.Journal, m *journal.Memb
 
 	var after map[string]string
 	var mtimes map[string]time.Time
-	has, err := e.manifests(ctx, m.Host, manifestDir)
-	if err == nil {
+	if !listedOnly {
+		var has []string
+		has, err = e.manifests(ctx, m.Host, manifestDir)
 		paths = union(paths, has)
+	}
+	if err == nil {
 		after, mtimes, err = e.readFilesMeta(ctx, m.Host, paths)
 	}
 	if err != nil {
@@ -985,10 +1028,10 @@ func (e *Engine) member(ctx context.Context, j *journal.Journal, m *journal.Memb
 	var g gate.Result
 	for i := range e.s.Expect.Files {
 		fe := &e.s.Expect.Files[i]
-		g.Files = append(g.Files, gate.Check(fe, before[fe.Path], after[fe.Path]))
+		g.Files = append(g.Files, gate.CheckIn(fe, before, after))
 	}
 	for _, p := range paths[len(e.s.Expect.Files):] { // the listed files come first
-		g.Files = append(g.Files, gate.Check(&spec.FileExpect{Path: p, Change: spec.ChangeUnchanged}, before[p], after[p]))
+		g.Files = append(g.Files, gate.CheckIn(&spec.FileExpect{Path: p, Change: spec.ChangeUnchanged}, before, after))
 	}
 	m.Gate = &g
 	for _, l := range g.Summary() {
@@ -996,8 +1039,12 @@ func (e *Engine) member(ctx context.Context, j *journal.Journal, m *journal.Memb
 	}
 	if !g.OK() {
 		stop()
-		return failMember(ExitGate, "gate refused: %s. Snapshots of the originals are in %s on %s",
-			strings.Join(g.Problems(), "; "), j.SnapshotDir, m.Host)
+		undo := ""
+		if c := g.Created(); len(c) > 0 {
+			undo = "; " + strings.Join(c, ", ") + " did not exist before: to roll back, remove it"
+		}
+		return failMember(ExitGate, "gate refused: %s. Snapshots of the originals are in %s on %s%s",
+			strings.Join(g.Problems(), "; "), j.SnapshotDir, m.Host, undo)
 	}
 
 	since := restartSince(*m.NodeClock, g, mtimes)
@@ -1059,18 +1106,29 @@ func restartSince(clock time.Time, g gate.Result, mtimes map[string]time.Time) t
 	return since
 }
 
-func (e *Engine) readSnapshot(ctx context.Context, host, dir string, paths []string) (map[string]string, error) {
+// readSnapshot returns m's originals, without the files that did not exist then.
+func (e *Engine) readSnapshot(ctx context.Context, host, dir string, m *journal.Member, paths []string) (map[string]string, error) {
 	snap := make([]string, 0, len(paths))
 	for _, p := range paths {
-		snap = append(snap, dir+"/"+snapName(p))
+		if !absentBefore(m, p) {
+			snap = append(snap, dir+"/"+snapName(p))
+		}
 	}
 	raw, err := e.readFiles(ctx, host, snap)
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]string{}
+	var lost []string
 	for _, p := range paths {
-		out[p] = raw[dir+"/"+snapName(p)]
+		if c, ok := raw[dir+"/"+snapName(p)]; ok {
+			out[p] = c
+		} else if !absentBefore(m, p) {
+			lost = append(lost, dir+"/"+snapName(p))
+		}
+	}
+	if len(lost) > 0 {
+		return nil, fmt.Errorf("no copy from before the first apply of %s on %s; put the original there to go on", strings.Join(lost, ", "), host)
 	}
 	return out, nil
 }
