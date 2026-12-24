@@ -6,6 +6,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -109,13 +112,14 @@ func (s *sim) run(c execx.Cmd) (execx.Result, error) {
 			dir := regexp.MustCompile(`D='([^']+)'`).FindStringSubmatch(script)[1]
 			for _, p := range []string{manifestPath, policyPath} {
 				dst := dir + "/" + snapName(p)
-				_, have := s.files[host][dst]
-				if have && strings.Contains(script, "STALE_SNAPSHOT") {
+				old, have := s.files[host][dst]
+				if !strings.Contains(script, "STALE_SNAPSHOT") {
+					continue // a retry copies nothing
+				}
+				if have && old != s.files[host][p] {
 					return execx.Result{Stdout: []byte(host + " | FAILED | rc=3 >>\nSTALE_SNAPSHOT " + dst + "\n")}, fmt.Errorf("rc 3")
 				}
-				if !have {
-					s.files[host][dst] = s.files[host][p]
-				}
+				s.files[host][dst] = s.files[host][p]
 			}
 			fmt.Fprintf(&out, "NODECLOCK %d\n", time.Now().Add(-time.Second).Unix())
 		case strings.Contains(script, "==FILE"):
@@ -358,11 +362,81 @@ func TestPlanIsReadOnly(t *testing.T) {
 
 func TestStaleSnapshotRefused(t *testing.T) {
 	sm := newSim()
+	state := t.TempDir()
 	y := specYAML("hold: {mode: none}\nsnapshotDir: /root/fixed\n")
 	sm.files["cp-b"]["/root/fixed/"+snapName(manifestPath)] = "left over from another run"
-	err := engine(t, sm, y, t.TempDir()).Run(context.Background())
+	err := engine(t, sm, y, state).Run(context.Background())
 	if Code(err) != ExitError || !strings.Contains(err.Error(), "another run") || len(sm.applied) != 0 {
 		t.Fatalf("a first attempt must not reuse another run's snapshot: %v %v", err, sm.applied)
+	}
+	// Nothing was copied, so a retry is still a first attempt.
+	e := engine(t, sm, y, state)
+	e.opt.RetryFailed = true
+	err = e.Run(context.Background())
+	if Code(err) != ExitError || !strings.Contains(err.Error(), "another run") || len(sm.applied) != 0 {
+		t.Fatalf("--retry-failed must not adopt another run's snapshot: %v %v", err, sm.applied)
+	}
+	delete(sm.files["cp-b"], "/root/fixed/"+snapName(manifestPath))
+	if err := e.Run(context.Background()); err != nil {
+		t.Fatalf("retry once the copy is moved aside: %v", err)
+	}
+}
+
+// shRemote runs the generated scripts for real, on files under a temp directory.
+type shRemote struct{}
+
+func (shRemote) Resolve(context.Context, string) error { return nil }
+func (shRemote) Shell(_ context.Context, _, script string) (string, error) {
+	var out, errb bytes.Buffer
+	c := exec.Command("sh", "-c", script)
+	c.Stdout, c.Stderr = &out, &errb
+	if err := c.Run(); err != nil {
+		return out.String(), fmt.Errorf("%v: %s", err, errb.String())
+	}
+	return out.String(), nil
+}
+
+func TestSnapshotScript(t *testing.T) {
+	dir := t.TempDir()
+	file, snaps := filepath.Join(dir, "apiserver.yaml"), filepath.Join(dir, "snaps")
+	copyOf := filepath.Join(snaps, snapName(file))
+	write := func(p, s string) {
+		t.Helper()
+		if err := os.WriteFile(p, []byte(s), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e := engine(t, newSim(), specYAML(""), t.TempDir())
+	e.rem = shRemote{}
+	snap := func(fresh bool) error {
+		_, err := e.snapshot(context.Background(), "cp-a", snaps, []string{file}, fresh)
+		return err
+	}
+	write(file, "original\n")
+	if err := snap(true); err != nil {
+		t.Fatal(err)
+	}
+	// Interrupted before the snapshot was recorded: our own copy, still identical.
+	if err := snap(true); err != nil {
+		t.Fatalf("an identical copy is the original: %v", err)
+	}
+	write(file, "changed\n")
+	if err := snap(true); err == nil || !strings.Contains(err.Error(), "another run") {
+		t.Fatalf("a first attempt must refuse a copy that differs: %v", err)
+	}
+	if err := snap(false); err != nil {
+		t.Fatalf("a retry keeps the original: %v", err)
+	}
+	if b, _ := os.ReadFile(copyOf); string(b) != "original\n" {
+		t.Fatalf("original overwritten with %q", b)
+	}
+	os.Remove(copyOf)
+	_ = snap(false)
+	if _, err := os.Stat(copyOf); err == nil {
+		t.Fatal("a retry must never record the changed file as the original")
+	}
+	if _, err := e.readFiles(context.Background(), "cp-a", []string{file, copyOf}); err == nil || !strings.Contains(err.Error(), "no such file: "+copyOf) {
+		t.Fatalf("a missing original must be named: %v", err)
 	}
 }
 

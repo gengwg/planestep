@@ -27,7 +27,7 @@ type Member struct {
 	State     string               `json:"state"`
 	Started   *time.Time           `json:"started,omitempty"`
 	Finished  *time.Time           `json:"finished,omitempty"`
-	NodeClock *time.Time           `json:"nodeClock,omitempty"` // node time just before the apply
+	NodeClock *time.Time           `json:"nodeClock,omitempty"` // node time at the first snapshot; nil means the originals are not saved yet
 	Gate      *gate.Result         `json:"gate,omitempty"`
 	Restarted map[string]time.Time `json:"restarted,omitempty"`
 	Watch     []WatchSample        `json:"watch,omitempty"`

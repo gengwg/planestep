@@ -304,6 +304,9 @@ func (e *Engine) readFilesMeta(ctx context.Context, host string, paths []string)
 	var b strings.Builder
 	b.WriteString("set -eu\n")
 	for _, p := range paths {
+		fmt.Fprintf(&b, "[ -e %s ] || { echo %s >&2; exit 3; }\n", remote.Quote(p), remote.Quote("no such file: "+p))
+	}
+	for _, p := range paths {
 		q := remote.Quote(p)
 		fmt.Fprintf(&b, "printf '==FILE %%s\\n' %s; printf '==MTIME %%s\\n' \"$(stat -c %%Y %s)\"; base64 -w0 %s 2>/dev/null; printf '\\n==END\\n'\n", q, q, q)
 	}
@@ -356,25 +359,28 @@ func snapName(p string) string {
 	return strings.ReplaceAll(strings.TrimPrefix(p, "/"), "/", "_") + ".pre"
 }
 
-// snapshot copies each file once (a retry keeps the original copy) and returns the
-// node's clock, so the restart check compares node time with node time. fresh means
-// this is the member's first attempt in this run: an existing copy then belongs to
-// another run and is refused rather than reused as "the original".
-func (e *Engine) snapshot(ctx context.Context, host, dir string, fresh bool) (time.Time, error) {
+// snapshot returns the node's clock, so the restart check compares node time with
+// node time, and when fresh first copies each path. fresh means this run has no
+// snapshot of the member yet, so nothing was applied to it: a copy that differs from
+// the file is another run's and is refused. Later attempts never copy, because the
+// files may already carry the change.
+func (e *Engine) snapshot(ctx context.Context, host, dir string, paths []string, fresh bool) (time.Time, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "set -eu\nD=%s\nmkdir -p \"$D\"\nchmod 700 \"$D\"\n", remote.Quote(dir))
-	for _, p := range e.paths() {
+	for _, p := range paths {
 		d := dir + "/" + snapName(p)
+		qp, qd, tmp := remote.Quote(p), remote.Quote(d), remote.Quote(d+".tmp")
 		if fresh {
-			fmt.Fprintf(&b, "if [ -e %s ]; then echo \"STALE_SNAPSHOT %s\"; exit 3; fi\n", remote.Quote(d), d)
+			fmt.Fprintf(&b, "if [ ! -e %s ]; then cp -p %s %s; mv %s %s; elif ! cmp -s %s %s; then echo %s; exit 3; fi\n",
+				qd, qp, tmp, tmp, qd, qp, qd, remote.Quote("STALE_SNAPSHOT "+d))
+		} else {
+			fmt.Fprintf(&b, "cmp -s %s %s || echo %s\n", qp, qd, remote.Quote("CHANGED_SINCE_SNAPSHOT "+p))
 		}
-		fmt.Fprintf(&b, "if [ ! -e %s ]; then cp -p %s %s.tmp && mv %s.tmp %s; fi\ncmp -s %s %s || echo \"CHANGED_SINCE_SNAPSHOT %s\"\n",
-			remote.Quote(d), remote.Quote(p), remote.Quote(d), remote.Quote(d), remote.Quote(d), remote.Quote(p), remote.Quote(d), p)
 	}
 	b.WriteString("echo \"NODECLOCK $(date -u +%s)\"\n")
 	out, err := e.rem.Shell(ctx, host, b.String())
 	if strings.Contains(out, "STALE_SNAPSHOT ") {
-		return time.Time{}, fmt.Errorf("%s already has a snapshot from another run in %s; move it aside or set a new snapshotDir", host, dir)
+		return time.Time{}, fmt.Errorf("%s already has a snapshot from another run in %s; move it aside, then rerun with --retry-failed", host, dir)
 	}
 	if err != nil {
 		return time.Time{}, err
@@ -734,7 +740,8 @@ func (e *Engine) member(ctx context.Context, j *journal.Journal, m *journal.Memb
 	e.logf("== %s (host %s)", m.Node, m.Host)
 	e.event(j, m, "member-start", "starting "+m.Node)
 
-	clock, err := e.snapshot(ctx, m.Host, j.SnapshotDir, prev == journal.StatePending)
+	fresh := m.NodeClock == nil
+	clock, err := e.snapshot(ctx, m.Host, j.SnapshotDir, e.paths(), fresh)
 	if err != nil {
 		if ctx.Err() != nil {
 			return interrupted("snapshot")
@@ -742,9 +749,13 @@ func (e *Engine) member(ctx context.Context, j *journal.Journal, m *journal.Memb
 		return failMember(ExitError, "snapshot: %v", err)
 	}
 	// Keep the first attempt's clock as a floor; the real restart bar is the last
-	// write to a changed file (see restartSince).
-	if m.NodeClock == nil {
+	// write to a changed file (see restartSince). It also records that the originals
+	// are in place, so it must reach the disk before anything is applied.
+	if fresh {
 		m.NodeClock = &clock
+		if err := j.Save(); err != nil {
+			return err
+		}
 	}
 	before, err := e.readSnapshot(ctx, m.Host, j.SnapshotDir)
 	if err != nil {

@@ -80,7 +80,7 @@ platform, and leaves the "when" to a hold hook now and to a request object later
 | preflight problem | nothing changes; exit 2 with every problem listed |
 | cluster unhealthy before a member (after 60s of retries) | member stays pending; exit 2; rerun continues once healthy |
 | lease moved to a pending member that is not last (on resume) | nothing changes; exit 2 |
-| snapshot from another run already on the member | member failed before any apply; exit 1 |
+| snapshot from another run already on the member | member failed before any apply, and again on `--retry-failed` until the copy is moved aside; exit 1 |
 | apply fails | member marked failed; exit 1; journal and apply log kept |
 | gate refuses | member marked failed; exit 2; originals in `snapshotDir`; next member untouched |
 | no restart after the last config write within `restartTimeout` | member failed; exit 2 |

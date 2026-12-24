@@ -65,7 +65,7 @@ For each member, in order:
    moved to a pending member that is not last.
 4. **Snapshot** each gated file to `snapshotDir` on the member (atomic copy). A retry
    or resume keeps the first copy, so the snapshot is always the original; a copy left
-   by another run is refused.
+   by another run is refused, on `--retry-failed` too, until you move it aside.
 5. **Apply**: your command, with `{{host}}`/`{{node}}` naming the one member.
 6. **Gate**: diff each file against its snapshot. `unchanged` files must not change;
    `allowed`/`required` files may only change lines matching `allow`; optional
