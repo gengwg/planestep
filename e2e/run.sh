@@ -5,7 +5,9 @@
 #
 #   1. plan               read-only preflight passes
 #   2. undeclared change  gate refuses after the first member; the others are untouched
-#   3. rollback           restore that member from its snapshot (the documented procedure)
+#   3. rollback           another spec is refused while that run is unfinished; restore the
+#                         member from its snapshot and archive the journal (the documented
+#                         procedure)
 #   4. real change        a second concurrent run is refused by the lock; Ctrl-C during the
 #                         first apply leaves the member resumable; then held, held, done,
 #                         in the planned order
@@ -48,6 +50,11 @@ set -e
 pass "gate refused on $FIRST; the other two members are untouched; rerun refuses"
 
 step "3. roll back $FIRST from its snapshot"
+set +e
+$PS run -f e2e/spec.yaml > "$WORK/blocked.log" 2>&1
+rc=$?
+set -e
+[[ $rc == 2 ]] && grep -q "is unfinished" "$WORK/blocked.log" || die "another spec must be refused while a run is unfinished (rc $rc): $(tail -5 "$WORK/blocked.log")"
 docker exec "$FIRST" sh -c '
   set -e; D=/root/planestep-bad
   cat $D/etc_kubernetes_audit_policy.yaml.pre > /etc/kubernetes/audit/policy.yaml
@@ -60,6 +67,8 @@ for i in $(seq 1 60); do
   sleep 5
 done
 [[ $(flag "$FIRST" maxbackup) == 10 && $(rules "$FIRST") == 2 ]] || die "rollback did not restore $FIRST"
+mkdir -p .planestep/archive
+mv .planestep/*.json .planestep/archive/
 sleep 20 # let the restored apiserver settle before the real run's preflight
 pass "$FIRST restored from /root/planestep-bad"
 

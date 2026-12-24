@@ -59,6 +59,16 @@ platform, and leaves the "when" to a hold hook now and to a request object later
   than the operator intended in ways a dry run does not show (certificate paths,
   volumes). Diffing the real files after the apply, on the first member, and stopping
   before the second, catches it at the cost of one member.
+- **Every manifest is gated, listed or not.** Renderers touch files the operator did not
+  think of, and a spec cannot list what nobody thought of. So everything in
+  `/etc/kubernetes/manifests` is snapshotted and must stay as it was unless the spec
+  says otherwise. A config file elsewhere has to be listed. The journal records which
+  files did not exist, because a missing copy could also be a lost original.
+- **`--resume` starts over, with the first originals.** An edited spec may change the
+  apply as well as the gate, so members done under the old one are redone rather than
+  trusted, and the finished run means every member passed the same spec. Only the run's
+  ID and its snapshots carry over. Preflight checks `count.before` against the
+  snapshots, because the live files already carry the change.
 - **Node clock for the restart check.** The pod's `startedAt` comes from the node's
   clock, so the bar it is compared with is node time too: the later of the node
   clock at the first snapshot and the modification time of the last changed file. A
@@ -80,13 +90,18 @@ platform, and leaves the "when" to a hold hook now and to a request object later
 | preflight problem | nothing changes; exit 2 with every problem listed |
 | cluster unhealthy before a member (after 60s of retries) | member stays pending; exit 2; rerun continues once healthy |
 | lease moved to a pending member that is not last (on resume) | nothing changes; exit 2 |
-| snapshot from another run already on the member | member failed before any apply; exit 1 |
+| snapshot from another run already on the member | member failed before any apply, and again on `--retry-failed` until the copy is moved aside; exit 1 |
 | apply fails | member marked failed; exit 1; journal and apply log kept |
 | gate refuses | member marked failed; exit 2; originals in `snapshotDir`; next member untouched |
 | no restart after the last config write within `restartTimeout` | member failed; exit 2 |
 | unhealthy after the apply | member failed; exit 2 |
 | interrupted (SIGINT/SIGTERM, timeout of the whole run) | the apply's process group is stopped; the member stays `running`; exit 1; rerun resumes it against the first snapshot. A crash of planestep itself leaves the same state. |
 | failed member, rerun | refused until `--retry-failed`; the retry is checked the same way (gate against the original snapshot, restart after the last write) |
+| spec edited while a run is part-way, or another spec run | refused, exit 2, until `--resume RUN` or the journal is archived |
+| a journal in the state directory cannot be read | refused, exit 1: it may be a run that is part-way |
+| a retried member has lost a copy from before the first apply | member failed before the apply; exit 1; put the original at the path named to go on |
+| a member left part-way by a version that saved only the listed files | goes on; the unlisted manifests are not checked on that member, and the log says so |
+| stopped part-way with `--lease` | the Lease is kept, so other state directories wait until the run is finished, or 2h |
 | a second run while one is active | refused by the state-directory lock |
 
 ## Self-service (Stage 2)

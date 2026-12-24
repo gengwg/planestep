@@ -10,8 +10,8 @@ import (
 	"os"
 	"os/signal"
 	"os/user"
+	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -30,8 +30,8 @@ var version = "dev"
 const usage = `planestep: gated, one-member-at-a-time changes to a Kubernetes control plane.
 
 Usage:
-  planestep plan    -f SPEC                 preflight and show what run would do (read-only)
-  planestep run     -f SPEC [--retry-failed] [--lease NS/NAME]
+  planestep plan    -f SPEC [--resume RUN]  preflight and show what run would do (read-only)
+  planestep run     -f SPEC [--retry-failed] [--resume RUN] [--lease NS/NAME]
                                             apply to the next member(s); resumes a held run
   planestep report  -f SPEC [--json]        render the run's journal
   planestep measure -f SPEC [--from T --to T | --settled]
@@ -74,6 +74,7 @@ func main() {
 	file := fs.String("f", "", "rollout spec")
 	state := fs.String("state", ".planestep", "state directory")
 	retry := fs.Bool("retry-failed", false, "retry a member whose earlier attempt failed")
+	resume := fs.String("resume", "", "go on with this unfinished run under a spec edited since it started: every member again, against the run's original snapshots")
 	lease := fs.String("lease", "", "run: hold this cluster Lease (NAMESPACE/NAME, e.g. planestep-system/planestep) so self-service passes wait")
 	asJSON := fs.Bool("json", false, "print JSON")
 	from := fs.String("from", "", "window start, RFC3339")
@@ -91,13 +92,12 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	opt := rollout.Options{StateDir: *state, Log: os.Stdout, Stdin: os.Stdin, RetryFailed: *retry}
+	opt := rollout.Options{StateDir: *state, Log: os.Stdout, Stdin: os.Stdin, RetryFailed: *retry, Resume: *resume}
+	leaveLease := func(bool) {}
 	if cmd == "run" && *lease != "" {
-		release, err := takeLease(ctx, s, *lease, &opt)
-		if err != nil {
+		if leaveLease, err = holdLease(s, *lease, &opt); err != nil {
 			exit(err)
 		}
-		defer release()
 	}
 	eng := rollout.New(s, execx.OS{}, opt)
 
@@ -106,16 +106,7 @@ func main() {
 		exit(eng.Plan(ctx))
 	case "run":
 		err := eng.Run(ctx)
-		switch {
-		case *lease == "":
-		case rollout.Code(err) == rollout.ExitHeld:
-			// Keep the lease across the hold so a self-service pass cannot start
-			// another change on a partly changed control plane. The next run
-			// renews it; it lapses on its own after 2h.
-			fmt.Fprintf(os.Stderr, "planestep: keeping lease %s while held; rerun within 2h to continue under it\n", *lease)
-		default:
-			releaseLease() // exit skips deferred calls
-		}
+		leaveLease(eng.PartWay())
 		exit(err)
 	case "report":
 		j, err := eng.Journal()
@@ -174,10 +165,10 @@ func runMeasure(ctx context.Context, eng *rollout.Engine, s *spec.Spec, from, to
 	if asJSON {
 		b, _ := json.MarshalIndent(res, "", "  ")
 		fmt.Println(string(b))
-		return nil
+		return res.Failed()
 	}
 	fmt.Print(res.Markdown(s.Measure.Top))
-	return nil
+	return res.Failed()
 }
 
 func exit(err error) {
@@ -245,32 +236,48 @@ func defaultHolder() string {
 	return "planestep@" + h + "/" + u
 }
 
-var releaseLease = func() {}
-
-// takeLease holds the cluster Lease for the run and renews it before each member.
-func takeLease(ctx context.Context, s *spec.Spec, ref string, opt *rollout.Options) (func(), error) {
+// holdLease makes a run hold the cluster Lease and renew it before each member. The run
+// takes it only once nothing in its state directory refuses it, and leave does nothing
+// before that, so a refused run cannot clear the Lease of the run it was refused for.
+//
+// leave gives the Lease back, unless the run is part-way: whether it is held, refused or
+// interrupted, no other runner may start on a partly changed control plane. The next run
+// from the same state directory renews it; it lapses on its own after 2h.
+func holdLease(s *spec.Spec, ref string, opt *rollout.Options) (leave func(partWay bool), err error) {
 	ns, name, ok := strings.Cut(ref, "/")
 	if !ok || ns == "" || name == "" {
 		return nil, fmt.Errorf("--lease wants NAMESPACE/NAME, got %q", ref)
 	}
+	dir, err := filepath.Abs(opt.StateDir)
+	if err != nil {
+		return nil, err
+	}
 	const ttl = 2 * time.Hour
-	holder := defaultHolder()
+	holder := defaultHolder() + ":" + dir // a run is its state directory, not its user
 	l := selfservice.NewLease(s.Kube, ns, name, execx.OS{}, time.Now)
-	if err := l.Lease(ctx, holder, ttl); err != nil {
-		return nil, &rollout.Error{Code: rollout.ExitGate, Msg: "lease " + ref + ": " + err.Error()}
+	taken := false
+	opt.Start = func(ctx context.Context) error {
+		if err := l.Lease(ctx, holder, ttl); err != nil {
+			return &rollout.Error{Code: rollout.ExitGate, Msg: "lease " + ref + ": " + err.Error()}
+		}
+		taken = true
+		return nil
 	}
 	opt.BeforeMember = func(ctx context.Context, _ *journal.Journal, _ *journal.Member) error {
 		return l.Lease(ctx, holder, ttl)
 	}
-	var once sync.Once
-	releaseLease = func() {
-		once.Do(func() {
-			c, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			if err := l.ReleaseLease(c, holder); err != nil {
-				fmt.Fprintln(os.Stderr, "planestep: release lease:", err)
-			}
-		})
-	}
-	return releaseLease, nil
+	return func(partWay bool) {
+		if !taken {
+			return
+		}
+		if partWay {
+			fmt.Fprintf(os.Stderr, "planestep: keeping lease %s while this run is part-way; go on with the same --state and --lease within 2h\n", ref)
+			return
+		}
+		c, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := l.ReleaseLease(c, holder); err != nil {
+			fmt.Fprintln(os.Stderr, "planestep: release lease:", err)
+		}
+	}, nil
 }

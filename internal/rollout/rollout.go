@@ -16,6 +16,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -67,12 +68,18 @@ type Options struct {
 	Log         io.Writer
 	Stdin       io.Reader
 	RetryFailed bool
-	Now         func() time.Time
+	// Resume names an unfinished run to go on with under a spec edited since it
+	// started. Every member is done again, against the run's original snapshots.
+	Resume string
+	Now    func() time.Time
 	// Poll is the restart-check poll interval. Default 5s.
 	Poll time.Duration
 	// HealthWait bounds how long a readiness check retries before it counts as a
 	// failure (the API can blip while a VIP moves). Default 60s.
 	HealthWait time.Duration
+	// Start, if set, runs once the state directory is locked and no other run in it
+	// blocks this one, before anything else. An error stops the run.
+	Start func(ctx context.Context) error
 	// BeforeMember, if set, runs before each member is started or resumed. An
 	// error holds the run there (exit 3) with the error as the reason.
 	BeforeMember func(ctx context.Context, j *journal.Journal, next *journal.Member) error
@@ -86,6 +93,7 @@ type Engine struct {
 	kube *kube.Client
 	rem  remote.Remote
 	opt  Options
+	cur  *journal.Journal // the run Run worked on
 }
 
 func New(s *spec.Spec, r execx.Runner, opt Options) *Engine {
@@ -186,11 +194,13 @@ type Preflight struct {
 	LeaseHolder string
 	Nodes       kube.NodeSummary
 	Problems    []string
+	Notes       []string
 }
 
 // Check runs the read-only preflight. Problems are returned, not an error, so plan
-// can print all of them at once.
-func (e *Engine) Check(ctx context.Context) (*Preflight, error) {
+// can print all of them at once. j is the run to go on with, or nil for a new one: a
+// member it has snapshots of is checked as it was then, not as the run left it.
+func (e *Engine) Check(ctx context.Context, j *journal.Journal) (*Preflight, error) {
 	p := &Preflight{Hosts: map[string]string{}}
 	if err := e.kube.Readyz(ctx); err != nil {
 		p.Problems = append(p.Problems, "API server not ready: "+err.Error())
@@ -225,6 +235,18 @@ func (e *Engine) Check(ctx context.Context) (*Preflight, error) {
 	isMember := map[string]bool{}
 	for _, m := range p.Members {
 		isMember[m] = true
+	}
+	saved := map[string]bool{} // members with original snapshots
+	if j != nil {
+		for _, n := range j.Started() {
+			saved[n] = j.Member(n).NodeClock != nil
+			if !isMember[n] {
+				p.Problems = append(p.Problems, n+": already started in run "+j.RunID+", so it must stay a member")
+			}
+			if d := e.s.SnapshotPath(j.RunID); saved[n] && d != j.SnapshotDir {
+				p.Problems = append(p.Problems, fmt.Sprintf("%s: its originals are in %s, so snapshotDir cannot change to %s", n, j.SnapshotDir, d))
+			}
+		}
 	}
 	if l := e.s.Members.LeaseLast; l != nil {
 		h, err := e.kube.LeaseHolder(ctx, *l)
@@ -270,13 +292,27 @@ func (e *Engine) Check(ctx context.Context) (*Preflight, error) {
 			p.Problems = append(p.Problems, m+": "+err.Error())
 			continue
 		}
-		files, err := e.readFiles(ctx, p.Hosts[m], e.paths())
+		var files map[string]string
+		if saved[m] {
+			files, err = e.readSnapshot(ctx, p.Hosts[m], j.SnapshotDir, j.Member(m), e.paths())
+		} else {
+			files, err = e.readFiles(ctx, p.Hosts[m], e.paths())
+		}
 		if err != nil {
 			p.Problems = append(p.Problems, m+": "+err.Error())
 			continue
 		}
 		for i := range e.s.Expect.Files {
 			fe := &e.s.Expect.Files[i]
+			if _, ok := files[fe.Path]; !ok {
+				if fe.Change == spec.ChangeUnchanged {
+					p.Problems = append(p.Problems, m+": "+fe.Path+": no such file before the apply; if the apply creates it, list it as required")
+					continue
+				}
+				if !saved[m] {
+					p.Notes = append(p.Notes, m+": "+fe.Path+" does not exist yet")
+				}
+			}
 			for _, pr := range gate.CheckBefore(fe, files[fe.Path]) {
 				p.Problems = append(p.Problems, m+": "+fe.Path+": "+pr)
 			}
@@ -293,7 +329,47 @@ func (e *Engine) paths() []string {
 	return out
 }
 
-// readFiles reads whole files from a host, base64-encoded in transit so bytes survive.
+// manifestDir is where kubeadm and Kubespray put static pods. Every file in it is
+// gated, listed in the spec or not.
+const manifestDir = "/etc/kubernetes/manifests"
+
+// manifests lists the files in dir that the kubelet would run: it follows symlinks
+// and skips dotfiles. A host without dir has none.
+func (e *Engine) manifests(ctx context.Context, host, dir string) ([]string, error) {
+	q := remote.Quote(dir)
+	out, err := e.rem.Shell(ctx, host, fmt.Sprintf("set -eu\nif [ -d %s ]; then find -L %s -maxdepth 1 -type f ! -name '.*'; fi\necho ==END\n", q, q))
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	for _, l := range strings.Split(out, "\n") {
+		l = strings.TrimRight(l, "\r")
+		if l == "==END" {
+			sort.Strings(files)
+			return files, nil
+		}
+		if strings.HasPrefix(l, dir+"/") {
+			files = append(files, l)
+		}
+	}
+	return nil, fmt.Errorf("list %s on %s: output cut short", dir, host)
+}
+
+// union returns a followed by what only b has.
+func union(a, b []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, p := range append(append([]string{}, a...), b...) {
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// readFiles reads whole files from a host, base64-encoded in transit so bytes survive. A
+// file that does not exist is left out of the result.
 func (e *Engine) readFiles(ctx context.Context, host string, paths []string) (map[string]string, error) {
 	f, _, err := e.readFilesMeta(ctx, host, paths)
 	return f, err
@@ -305,7 +381,8 @@ func (e *Engine) readFilesMeta(ctx context.Context, host string, paths []string)
 	b.WriteString("set -eu\n")
 	for _, p := range paths {
 		q := remote.Quote(p)
-		fmt.Fprintf(&b, "printf '==FILE %%s\\n' %s; printf '==MTIME %%s\\n' \"$(stat -c %%Y %s)\"; base64 -w0 %s 2>/dev/null; printf '\\n==END\\n'\n", q, q, q)
+		fmt.Fprintf(&b, "if [ -e %s ]; then printf '==FILE %%s\\n' %s; printf '==MTIME %%s\\n' \"$(stat -c %%Y %s)\"; base64 -w0 %s 2>/dev/null; printf '\\n==END\\n'; else echo %s; fi\n",
+			q, q, q, q, remote.Quote("==ABSENT "+p))
 	}
 	out, err := e.rem.Shell(ctx, host, b.String())
 	if err != nil {
@@ -315,7 +392,7 @@ func (e *Engine) readFilesMeta(ctx context.Context, host string, paths []string)
 }
 
 func parseFiles(out string, want []string) (map[string]string, map[string]time.Time, error) {
-	files, mtimes := map[string]string{}, map[string]time.Time{}
+	files, mtimes, absent := map[string]string{}, map[string]time.Time{}, map[string]bool{}
 	sc := bufio.NewScanner(strings.NewReader(out))
 	sc.Buffer(make([]byte, 64*1024*1024), 64*1024*1024)
 	cur, body := "", ""
@@ -323,6 +400,8 @@ func parseFiles(out string, want []string) (map[string]string, map[string]time.T
 		// raw over SSH runs with a tty: lines end in \r\n.
 		l := strings.TrimRight(sc.Text(), "\r")
 		switch {
+		case strings.HasPrefix(l, "==ABSENT "):
+			absent[strings.TrimPrefix(l, "==ABSENT ")] = true
 		case strings.HasPrefix(l, "==FILE "):
 			cur, body = strings.TrimPrefix(l, "==FILE "), ""
 		case strings.HasPrefix(l, "==MTIME ") && cur != "":
@@ -344,7 +423,7 @@ func parseFiles(out string, want []string) (map[string]string, map[string]time.T
 		return nil, nil, fmt.Errorf("read remote output: %w", err)
 	}
 	for _, p := range want {
-		if _, ok := files[p]; !ok {
+		if _, ok := files[p]; !ok && !absent[p] {
 			return nil, nil, fmt.Errorf("could not read %s", p)
 		}
 	}
@@ -356,30 +435,40 @@ func snapName(p string) string {
 	return strings.ReplaceAll(strings.TrimPrefix(p, "/"), "/", "_") + ".pre"
 }
 
-// snapshot copies each file once (a retry keeps the original copy) and returns the
-// node's clock, so the restart check compares node time with node time. fresh means
-// this is the member's first attempt in this run: an existing copy then belongs to
-// another run and is refused rather than reused as "the original".
-func (e *Engine) snapshot(ctx context.Context, host, dir string, fresh bool) (time.Time, error) {
+// snapshot returns the node's clock, so the restart check compares node time with
+// node time, and when fresh first copies each path. fresh means this run has no
+// snapshot of the member yet, so nothing was applied to it: a copy that differs from
+// the file is another run's and is refused. Later attempts never copy, because the
+// files may already carry the change. absent lists the paths that do not exist yet,
+// which only a file the spec lets change may do.
+func (e *Engine) snapshot(ctx context.Context, host, dir string, paths []string, fresh bool) (clock time.Time, absent []string, err error) {
+	mayBeNew := map[string]bool{}
+	for _, f := range e.s.Expect.Files {
+		mayBeNew[f.Path] = f.Change != spec.ChangeUnchanged
+	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "set -eu\nD=%s\nmkdir -p \"$D\"\nchmod 700 \"$D\"\n", remote.Quote(dir))
-	for _, p := range e.paths() {
+	for _, p := range paths {
 		d := dir + "/" + snapName(p)
+		qp, qd, tmp := remote.Quote(p), remote.Quote(d), remote.Quote(d+".tmp")
 		if fresh {
-			fmt.Fprintf(&b, "if [ -e %s ]; then echo \"STALE_SNAPSHOT %s\"; exit 3; fi\n", remote.Quote(d), d)
+			fmt.Fprintf(&b, "if [ -e %s ]; then cmp -s %s %s || { echo %s; exit 3; }\n", qd, qp, qd, remote.Quote("STALE_SNAPSHOT "+d))
+			if mayBeNew[p] {
+				fmt.Fprintf(&b, "elif [ ! -e %s ]; then echo %s\n", qp, remote.Quote("ABSENT "+p))
+			}
+			fmt.Fprintf(&b, "else cp -p %s %s; mv %s %s; fi\n", qp, tmp, tmp, qd)
+		} else {
+			fmt.Fprintf(&b, "[ ! -e %s ] || cmp -s %s %s || echo %s\n", qd, qp, qd, remote.Quote("CHANGED_SINCE_SNAPSHOT "+p))
 		}
-		fmt.Fprintf(&b, "if [ ! -e %s ]; then cp -p %s %s.tmp && mv %s.tmp %s; fi\ncmp -s %s %s || echo \"CHANGED_SINCE_SNAPSHOT %s\"\n",
-			remote.Quote(d), remote.Quote(p), remote.Quote(d), remote.Quote(d), remote.Quote(d), remote.Quote(p), remote.Quote(d), p)
 	}
 	b.WriteString("echo \"NODECLOCK $(date -u +%s)\"\n")
 	out, err := e.rem.Shell(ctx, host, b.String())
 	if strings.Contains(out, "STALE_SNAPSHOT ") {
-		return time.Time{}, fmt.Errorf("%s already has a snapshot from another run in %s; move it aside or set a new snapshotDir", host, dir)
+		return clock, nil, fmt.Errorf("%s already has a snapshot from another run in %s; move it aside, then rerun with --retry-failed", host, dir)
 	}
 	if err != nil {
-		return time.Time{}, err
+		return clock, nil, err
 	}
-	var clock time.Time
 	for _, l := range strings.Split(out, "\n") {
 		l = strings.TrimRight(l, "\r")
 		if strings.HasPrefix(l, "NODECLOCK ") {
@@ -388,23 +477,45 @@ func (e *Engine) snapshot(ctx context.Context, host, dir string, fresh bool) (ti
 				clock = time.Unix(sec, 0).UTC()
 			}
 		}
+		if strings.HasPrefix(l, "ABSENT ") {
+			absent = append(absent, strings.TrimPrefix(l, "ABSENT "))
+		}
 		if strings.HasPrefix(l, "CHANGED_SINCE_SNAPSHOT ") {
 			e.logf("note: %s differs from its snapshot on %s (a retry after a partial apply)", strings.TrimPrefix(l, "CHANGED_SINCE_SNAPSHOT "), host)
 		}
 	}
 	if clock.IsZero() {
-		return clock, fmt.Errorf("snapshot on %s: no node clock in output", host)
+		return clock, nil, fmt.Errorf("snapshot on %s: no node clock in output", host)
 	}
-	return clock, nil
+	return clock, absent, nil
+}
+
+// absentBefore reports whether path did not exist at m's first snapshot. That snapshot
+// covered every manifest, so one it does not mention was not there, even if the spec did
+// not list it yet.
+func absentBefore(m *journal.Member, path string) bool {
+	if slices.Contains(m.Absent, path) {
+		return true
+	}
+	name := filepath.Base(path)
+	return m.Files != nil && path == manifestDir+"/"+name && !strings.HasPrefix(name, ".") && !slices.Contains(m.Files, path)
 }
 
 // Plan prints the preflight and what run would do, changing nothing.
 func (e *Engine) Plan(ctx context.Context) error {
-	p, err := e.Check(ctx)
+	j, err := e.openRun(ctx)
 	if err != nil {
 		return err
 	}
-	e.printPlan(p, e.s.RunID(e.opt.Now()))
+	p, err := e.Check(ctx, j)
+	if err != nil {
+		return err
+	}
+	runID := e.s.RunID(e.opt.Now())
+	if j != nil {
+		runID = j.RunID
+	}
+	e.printPlan(p, runID)
 	if len(p.Problems) > 0 {
 		return fail(ExitGate, "preflight found %d problem(s)", len(p.Problems))
 	}
@@ -435,6 +546,8 @@ func (e *Engine) printPlan(p *Preflight, runID string) {
 		s := "  " + f.Path + ": " + f.Change
 		if len(f.Allow) > 0 {
 			s += ", allowed lines " + strings.Join(f.Allow, " | ")
+		} else if f.Change != spec.ChangeUnchanged && f.SHA256 == "" {
+			s += ", any line may change"
 		}
 		if f.Count != nil {
 			s += fmt.Sprintf(", count %q", f.Count.Pattern)
@@ -447,8 +560,12 @@ func (e *Engine) printPlan(p *Preflight, runID string) {
 		}
 		fmt.Fprintln(w, s)
 	}
+	fmt.Fprintf(w, "  every other file in %s: unchanged\n", manifestDir)
 	if len(e.s.Expect.Restart) > 0 {
 		fmt.Fprintf(w, "  must restart: %s\n", strings.Join(e.s.Expect.Restart, ", "))
+	}
+	for _, n := range p.Notes {
+		fmt.Fprintln(w, "  note: "+n)
 	}
 	if len(p.Problems) == 0 {
 		fmt.Fprintln(w, "preflight: ok")
@@ -479,20 +596,71 @@ func (e *Engine) watchSet(order []string) map[string]bool {
 	return set
 }
 
-// findJournal returns the newest unfinished journal for this spec, or nil.
-func (e *Engine) findJournal() (*journal.Journal, error) {
-	matches, _ := filepath.Glob(filepath.Join(e.opt.StateDir, "*-"+e.s.Hash[:8]+".json"))
-	sort.Strings(matches)
-	for i := len(matches) - 1; i >= 0; i-- {
-		j, err := journal.Load(matches[i])
-		if err != nil {
-			return nil, err
+// openRun returns the run to go on with: this spec's newest unfinished one, or the one
+// named by Resume. nil means start a new run, which is refused while another run is
+// part-way: it would take the files that run changed for the originals. A journal that
+// cannot be read may be such a run, so it blocks too. Runs on other clusters do not
+// count; one that does not record its cluster does.
+func (e *Engine) openRun(ctx context.Context) (*journal.Journal, error) {
+	all, err := journal.List(e.opt.StateDir)
+	if err != nil {
+		return nil, fail(ExitError, "cannot tell whether an earlier run is unfinished: %v; repair the file, or check the members and move it out of %s. "+
+			"If it is from another cluster, use another --state for this one", err, e.opt.StateDir)
+	}
+	var runs []*journal.Journal
+	here := ""
+	for _, j := range all {
+		if j.Done == nil && j.Cluster != "" {
+			if here == "" {
+				err := e.healthy(ctx, func() (err error) { here, err = e.kube.ClusterID(ctx); return err })
+				if err != nil {
+					return nil, fail(ExitError, "cannot tell whether unfinished run %s is on this cluster: %v; if it is not, use another --state for this one", j.RunID, err)
+				}
+			}
+			if j.Cluster != here {
+				if j.RunID == e.opt.Resume {
+					return nil, fail(ExitGate, "run %s is on another cluster (see kube in %s)", j.RunID, j.SpecPath)
+				}
+				continue
+			}
 		}
-		if j != nil && j.Done == nil && j.SpecSHA256 == e.s.Hash {
-			return j, nil
+		runs = append(runs, j)
+	}
+	var open *journal.Journal
+	for _, j := range runs {
+		mine := j.SpecSHA256 == e.s.Hash
+		if e.opt.Resume != "" {
+			mine = j.RunID == e.opt.Resume
+		}
+		if mine && j.Done == nil && e.inPlace(j) {
+			open = j
 		}
 	}
-	return nil, nil
+	if e.opt.Resume != "" && open == nil {
+		path := journal.Path(e.opt.StateDir, e.opt.Resume)
+		if j, _ := journal.Load(path); j != nil {
+			return nil, fail(ExitGate, "run %s is finished; leave out --resume to start a new run", e.opt.Resume)
+		}
+		return nil, fail(ExitError, "no journal for run %s (%s)", e.opt.Resume, path)
+	}
+	for _, j := range runs {
+		if started := j.Started(); j != open && j.Done == nil && len(started) > 0 {
+			other := ""
+			if j.Cluster == "" {
+				other = ". It does not record its cluster (an older version did not); if that is not this one, use another --state here"
+			}
+			return nil, fail(ExitGate, "run %s (spec %s) is unfinished and already started %s; a new run would take the files it changed for the originals. "+
+				"To go on with that run under this spec, add --resume %s. If you finished it or rolled it back by hand, move %s to %s%s",
+				j.RunID, j.SpecPath, strings.Join(started, ", "), j.RunID, j.File(), filepath.Join(e.opt.StateDir, "archive"), other)
+		}
+	}
+	return open, nil
+}
+
+// inPlace reports whether j has its own file name. A renamed journal, or a copy such as
+// a saved `report --json`, may be out of date and is never resumed from.
+func (e *Engine) inPlace(j *journal.Journal) bool {
+	return j.File() == journal.Path(e.opt.StateDir, j.RunID)
 }
 
 // lock holds an exclusive lock on the state directory for the whole run, so two
@@ -527,30 +695,56 @@ func (e *Engine) runOnce(ctx context.Context) error {
 		return err
 	}
 	defer unlock()
-	j, err := e.findJournal()
+	j, err := e.openRun(ctx)
 	if err != nil {
 		return err
 	}
-	if j == nil {
-		p, err := e.Check(ctx)
+	e.cur = j
+	if e.opt.Start != nil {
+		if err := e.opt.Start(ctx); err != nil {
+			return err
+		}
+	}
+	if j == nil || j.SpecSHA256 != e.s.Hash {
+		p, err := e.Check(ctx, j)
 		if err != nil {
 			return err
 		}
 		now := e.opt.Now().UTC()
 		runID := e.s.RunID(now)
+		if j != nil {
+			runID = j.RunID
+		}
 		e.printPlan(p, runID)
 		if len(p.Problems) > 0 {
 			return fail(ExitGate, "preflight found %d problem(s); nothing was changed", len(p.Problems))
 		}
-		j = journal.New(journal.Path(e.opt.StateDir, runID))
-		j.Name, j.RunID, j.SpecPath, j.SpecSHA256 = e.s.Name, runID, e.s.Path, e.s.Hash
-		j.SnapshotDir, j.Created, j.Before, j.LeaseHolder = e.s.SnapshotPath(runID), now, p.Nodes, p.LeaseHolder
-		for _, m := range p.Order {
-			j.Members = append(j.Members, &journal.Member{Node: m, Host: p.Hosts[m], State: journal.StatePending})
+		if j == nil {
+			j = journal.New(journal.Path(e.opt.StateDir, runID))
+			j.RunID, j.Created, j.Before = runID, now, p.Nodes
+			if j.Cluster, err = e.kube.ClusterID(ctx); err != nil {
+				e.logf("note: cannot identify the cluster (%v); until this run is done it blocks runs on any cluster with this state directory", err)
+			}
+		} else {
+			e.logf("run %s goes on under the edited spec, from the first member", runID)
+			j.SpecEdits = append(j.SpecEdits, journal.SpecEdit{At: now, From: j.SpecSHA256})
+			j.Prepared = nil
 		}
+		j.Name, j.SpecPath, j.SpecSHA256 = e.s.Name, e.s.Path, e.s.Hash
+		j.SnapshotDir, j.LeaseHolder = e.s.SnapshotPath(runID), p.LeaseHolder
+		var members []*journal.Member
+		for _, n := range p.Order {
+			m := &journal.Member{Node: n, Host: p.Hosts[n], State: journal.StatePending}
+			if old := j.Member(n); old != nil {
+				m.Started, m.NodeClock, m.Files, m.Absent = old.Started, old.NodeClock, old.Files, old.Absent
+			}
+			members = append(members, m)
+		}
+		j.Members = members
 		if err := j.Save(); err != nil {
 			return err
 		}
+		e.cur = j
 		e.event(j, nil, "preflight-ok", "preflight passed; journal "+j.File())
 	} else {
 		e.logf("resuming run %s from %s", j.RunID, j.File())
@@ -597,7 +791,7 @@ func (e *Engine) runOnce(ctx context.Context) error {
 			return nil
 		}
 		if m.State == journal.StateFailed && !e.opt.RetryFailed {
-			return fail(ExitGate, "%s failed earlier (%s); fix it, then rerun with --retry-failed", m.Node, m.Error)
+			return fail(ExitGate, "%s failed earlier (%s); fix it, then rerun with --retry-failed, or with --resume %s if you edit the spec", m.Node, m.Error, j.RunID)
 		}
 		if e.opt.BeforeMember != nil {
 			if err := e.opt.BeforeMember(ctx, j, m); err != nil {
@@ -620,6 +814,12 @@ func (e *Engine) runOnce(ctx context.Context) error {
 	}
 }
 
+// PartWay reports whether Run left its run unfinished with a member started, however it
+// stopped: nothing else may change the control plane until it is finished or undone.
+func (e *Engine) PartWay() bool {
+	return e.cur != nil && e.cur.Done == nil && len(e.cur.Started()) > 0
+}
+
 // checkLeaseOnResume re-reads the lease: if it moved to a pending member that is not
 // the last one, that member would be restarted while it serves the VIP.
 func (e *Engine) checkLeaseOnResume(ctx context.Context, j *journal.Journal) error {
@@ -639,7 +839,7 @@ func (e *Engine) checkLeaseOnResume(ctx context.Context, j *journal.Journal) err
 	}
 	for i, n := range pending {
 		if n == h && i != len(pending)-1 {
-			return fail(ExitGate, "lease %s/%s moved to %s, which is not the last pending member (pending: %s); wait for it to move back, or start a new run",
+			return fail(ExitGate, "lease %s/%s moved to %s, which is not the last pending member (pending: %s); wait for it to move back",
 				l.Namespace, l.Name, h, strings.Join(pending, ", "))
 		}
 	}
@@ -734,7 +934,26 @@ func (e *Engine) member(ctx context.Context, j *journal.Journal, m *journal.Memb
 	e.logf("== %s (host %s)", m.Node, m.Host)
 	e.event(j, m, "member-start", "starting "+m.Node)
 
-	clock, err := e.snapshot(ctx, m.Host, j.SnapshotDir, prev == journal.StatePending)
+	fresh := m.NodeClock == nil
+	had := m.Files
+	listedOnly := !fresh && had == nil
+	if listedOnly {
+		e.logf("note: %s was started by an older version, which saved only the files the spec lists; its other manifests are not checked", m.Node)
+	}
+	if fresh {
+		var err error
+		if had, err = e.manifests(ctx, m.Host, manifestDir); err != nil {
+			if ctx.Err() != nil {
+				return interrupted("snapshot")
+			}
+			return failMember(ExitError, "list manifests: %v", err)
+		}
+		if len(had) == 0 {
+			e.logf("note: no files in %s on %s; only the files listed in the spec are checked", manifestDir, m.Host)
+		}
+	}
+	paths := union(e.paths(), had)
+	clock, absent, err := e.snapshot(ctx, m.Host, j.SnapshotDir, paths, fresh)
 	if err != nil {
 		if ctx.Err() != nil {
 			return interrupted("snapshot")
@@ -742,11 +961,15 @@ func (e *Engine) member(ctx context.Context, j *journal.Journal, m *journal.Memb
 		return failMember(ExitError, "snapshot: %v", err)
 	}
 	// Keep the first attempt's clock as a floor; the real restart bar is the last
-	// write to a changed file (see restartSince).
-	if m.NodeClock == nil {
-		m.NodeClock = &clock
+	// write to a changed file (see restartSince). It also records that the originals
+	// are in place, so it must reach the disk before anything is applied.
+	if fresh {
+		m.NodeClock, m.Files, m.Absent = &clock, paths, absent
+		if err := j.Save(); err != nil {
+			return err
+		}
 	}
-	before, err := e.readSnapshot(ctx, m.Host, j.SnapshotDir)
+	before, err := e.readSnapshot(ctx, m.Host, j.SnapshotDir, m, paths)
 	if err != nil {
 		if ctx.Err() != nil {
 			return interrupted("snapshot")
@@ -785,7 +1008,16 @@ func (e *Engine) member(ctx context.Context, j *journal.Journal, m *journal.Memb
 		return failMember(ExitError, "apply failed: %v (log %s)", err, logPath)
 	}
 
-	after, mtimes, err := e.readFilesMeta(ctx, m.Host, e.paths())
+	var after map[string]string
+	var mtimes map[string]time.Time
+	if !listedOnly {
+		var has []string
+		has, err = e.manifests(ctx, m.Host, manifestDir)
+		paths = union(paths, has)
+	}
+	if err == nil {
+		after, mtimes, err = e.readFilesMeta(ctx, m.Host, paths)
+	}
 	if err != nil {
 		stop()
 		if ctx.Err() != nil {
@@ -796,7 +1028,10 @@ func (e *Engine) member(ctx context.Context, j *journal.Journal, m *journal.Memb
 	var g gate.Result
 	for i := range e.s.Expect.Files {
 		fe := &e.s.Expect.Files[i]
-		g.Files = append(g.Files, gate.Check(fe, before[fe.Path], after[fe.Path]))
+		g.Files = append(g.Files, gate.CheckIn(fe, before, after))
+	}
+	for _, p := range paths[len(e.s.Expect.Files):] { // the listed files come first
+		g.Files = append(g.Files, gate.CheckIn(&spec.FileExpect{Path: p, Change: spec.ChangeUnchanged}, before, after))
 	}
 	m.Gate = &g
 	for _, l := range g.Summary() {
@@ -804,8 +1039,12 @@ func (e *Engine) member(ctx context.Context, j *journal.Journal, m *journal.Memb
 	}
 	if !g.OK() {
 		stop()
-		return failMember(ExitGate, "gate refused: %s. Snapshots of the originals are in %s on %s",
-			strings.Join(g.Problems(), "; "), j.SnapshotDir, m.Host)
+		undo := ""
+		if c := g.Created(); len(c) > 0 {
+			undo = "; " + strings.Join(c, ", ") + " did not exist before: to roll back, remove it"
+		}
+		return failMember(ExitGate, "gate refused: %s. Snapshots of the originals are in %s on %s%s",
+			strings.Join(g.Problems(), "; "), j.SnapshotDir, m.Host, undo)
 	}
 
 	since := restartSince(*m.NodeClock, g, mtimes)
@@ -867,18 +1106,29 @@ func restartSince(clock time.Time, g gate.Result, mtimes map[string]time.Time) t
 	return since
 }
 
-func (e *Engine) readSnapshot(ctx context.Context, host, dir string) (map[string]string, error) {
-	snap := make([]string, 0, len(e.s.Expect.Files))
-	for _, p := range e.paths() {
-		snap = append(snap, dir+"/"+snapName(p))
+// readSnapshot returns m's originals, without the files that did not exist then.
+func (e *Engine) readSnapshot(ctx context.Context, host, dir string, m *journal.Member, paths []string) (map[string]string, error) {
+	snap := make([]string, 0, len(paths))
+	for _, p := range paths {
+		if !absentBefore(m, p) {
+			snap = append(snap, dir+"/"+snapName(p))
+		}
 	}
 	raw, err := e.readFiles(ctx, host, snap)
 	if err != nil {
 		return nil, err
 	}
 	out := map[string]string{}
-	for _, p := range e.paths() {
-		out[p] = raw[dir+"/"+snapName(p)]
+	var lost []string
+	for _, p := range paths {
+		if c, ok := raw[dir+"/"+snapName(p)]; ok {
+			out[p] = c
+		} else if !absentBefore(m, p) {
+			lost = append(lost, dir+"/"+snapName(p))
+		}
+	}
+	if len(lost) > 0 {
+		return nil, fmt.Errorf("no copy from before the first apply of %s on %s; put the original there to go on", strings.Join(lost, ", "), host)
 	}
 	return out, nil
 }
@@ -913,13 +1163,15 @@ func (e *Engine) waitRestart(ctx context.Context, component, node string, since 
 	}
 }
 
-// watch samples node readiness and the lease holder until the returned func is called.
-func (e *Engine) watch(ctx context.Context) func() []journal.WatchSample {
-	ctx, cancel := context.WithCancel(ctx)
+// watch samples node readiness and the lease holder until the returned func is
+// called. The first sample is taken before it returns and the last one on stop, so an
+// apply shorter than the interval still has a before and an after.
+func (e *Engine) watch(parent context.Context) func() []journal.WatchSample {
+	ctx, cancel := context.WithCancel(parent)
 	var mu sync.Mutex
 	var samples []journal.WatchSample
 	done := make(chan struct{})
-	sample := func() {
+	sample := func(ctx context.Context) {
 		s := journal.WatchSample{At: e.opt.Now().UTC()}
 		ns, err := e.kube.Nodes(ctx, "")
 		if err != nil {
@@ -931,29 +1183,30 @@ func (e *Engine) watch(ctx context.Context) func() []journal.WatchSample {
 			s.LeaseHolder, _ = e.kube.LeaseHolder(ctx, *e.s.Members.LeaseLast)
 		}
 		if ctx.Err() != nil {
-			return // cut short by stop, not a real reading
+			return // cut short, not a real reading
 		}
 		mu.Lock()
 		samples = append(samples, s)
 		mu.Unlock()
 	}
+	sample(ctx)
 	go func() {
 		defer close(done)
 		t := time.NewTicker(e.s.Watch.Interval.Duration)
 		defer t.Stop()
-		sample()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-t.C:
-				sample()
+				sample(ctx)
 			}
 		}
 	}()
 	return func() []journal.WatchSample {
 		cancel()
 		<-done
+		sample(parent)
 		mu.Lock()
 		defer mu.Unlock()
 		return samples
@@ -961,15 +1214,13 @@ func (e *Engine) watch(ctx context.Context) func() []journal.WatchSample {
 }
 
 // watchVerdict returns the nodes that went NotReady during the watch, against the
-// watch's own first good sample (falling back to the run's start), plus a note for
-// the log. Unreadable samples go in the note only: they are not a node failure.
+// watch's own first sample (the run's start if that one was unreadable: a later sample
+// may already show the damage), plus a note for the log. Unreadable samples go in the
+// note only: they are not a node failure.
 func watchVerdict(before kube.NodeSummary, samples []journal.WatchSample) ([]string, string) {
 	base := before.NotReadyNames
-	for _, s := range samples {
-		if s.Err == "" {
-			base = s.Nodes.NotReadyNames
-			break
-		}
+	if len(samples) > 0 && samples[0].Err == "" {
+		base = samples[0].Nodes.NotReadyNames
 	}
 	was := map[string]bool{}
 	for _, n := range base {
@@ -1055,12 +1306,16 @@ func (e *Engine) event(j *journal.Journal, m *journal.Member, kind, msg string) 
 
 // Journal returns the newest journal for this spec, finished or not.
 func (e *Engine) Journal() (*journal.Journal, error) {
-	matches, _ := filepath.Glob(filepath.Join(e.opt.StateDir, "*-"+e.s.Hash[:8]+".json"))
-	if len(matches) == 0 {
-		return nil, fmt.Errorf("no journal for this spec under %s", e.opt.StateDir)
+	runs, err := journal.List(e.opt.StateDir)
+	for i := len(runs) - 1; i >= 0; i-- {
+		if runs[i].SpecSHA256 == e.s.Hash && e.inPlace(runs[i]) {
+			return runs[i], nil
+		}
 	}
-	sort.Strings(matches)
-	return journal.Load(matches[len(matches)-1])
+	if err != nil {
+		return nil, err
+	}
+	return nil, fmt.Errorf("no journal for this spec under %s", e.opt.StateDir)
 }
 
 // Remote exposes the remote runner for measure.

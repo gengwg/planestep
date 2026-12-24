@@ -26,7 +26,10 @@ type Member struct {
 	FreeBytes  int64            `json:"freeBytes,omitempty"`
 	LogPath    string           `json:"logPath,omitempty"`
 	NoFiles    bool             `json:"noFiles,omitempty"`
-	Err        string           `json:"error,omitempty"`
+	// KeptFrom is the oldest event left, set when it is after the window start: the
+	// events before it have rotated out and are missing from the counts.
+	KeptFrom *time.Time `json:"keptFrom,omitempty"`
+	Err      string     `json:"error,omitempty"`
 }
 
 type Result struct {
@@ -39,27 +42,39 @@ type Result struct {
 // apiserver manifest's --audit-log-path (auditDir overrides the directory), reads
 // the files written since from (find -newermt with an epoch, so the host's time zone
 // cannot shift the window), keeps events whose stageTimestamp falls in [from, to),
-// and prints totals, per-user counts, the rotation flags and free space.
+// and prints totals, per-user counts, the rotation flags and free space. Rotated files
+// may be gzipped (--audit-log-compress); while one is being compressed the plain file is
+// still there, so its .gz is skipped. Older files are not read, but if there are none
+// and the oldest event is after from, the start of the window is gone: "keptfrom".
 func Script(auditDir, manifest string, from, to time.Time) string {
 	f := from.UTC().Format("2006-01-02T15:04:05")
 	t := to.UTC().Format("2006-01-02T15:04:05")
 	return fmt.Sprintf(`set -eu
-M=%s
+M=%[1]s
 P=$(grep -oE -- '--audit-log-path=[^ "]+' "$M" 2>/dev/null | head -1 | cut -d= -f2 || true)
-D=%s
+D=%[2]s
 [ -n "$D" ] || D=$(dirname "${P:-/nonexistent/x}")
 B=$(basename "${P:-}"); B=${B%%.log}
 echo "path ${P:-unknown} dir $D"
-F=$(find "$D" -maxdepth 1 -type f -name "${B}*" -newermt "@%d" 2>/dev/null | sort || true)
+F=$(find "$D" -maxdepth 1 -type f -name "${B}*" -newermt "@%[3]d" 2>/dev/null | sort || true)
+OLD=$(find "$D" -maxdepth 1 -type f -name "${B}*" ! -newermt "@%[3]d" 2>/dev/null | head -1 || true)
 if [ -n "$F" ]; then
-cat $F | awk -v s=%q -v e=%q '
+for f in $F; do
+  if [ "$f" != "${f%%.gz}" ] && [ -e "${f%%.gz}" ]; then continue; fi
+  gzip -cdf < "$f" || printf '\n==UNREADABLE %%s\n' "$f"
+done | awk -v s=%[4]q -v e=%[5]q -v old="${OLD:+1}" '
+/^==UNREADABLE / { print "unreadable " substr($0, 14); next }
 match($0, /"stageTimestamp":"[^"]+"/) {
   ts = substr($0, RSTART+18, RLENGTH-19)
+  if (o == "" || ts < o) o = ts
   if (ts < s || ts >= e) next
   n++; b += length($0) + 1
   if (match($0, /"user":\{"username":"[^"]+"/)) u[substr($0, RSTART+20, RLENGTH-21)]++
 }
-END { printf "total %%d %%d\n", n, b; for (k in u) printf "user %%d %%s\n", u[k], k }'
+END {
+  printf "total %%d %%d\n", n, b; for (k in u) printf "user %%d %%s\n", u[k], k
+  if (!old && substr(o, 1, 19) > s) print "keptfrom " o
+}'
 else echo "total 0 0"; echo "nofiles"; fi
 for k in maxbackup maxsize maxage; do v=$(grep -oE -- "--audit-log-$k=[0-9]+" "$M" 2>/dev/null | head -1 | cut -d= -f2 || true); echo "flag $k ${v:--1}"; done
 echo "free $(df -Pk "$D" 2>/dev/null | awk 'NR==2 {print $4*1024}')"
@@ -103,6 +118,15 @@ func Parse(host, out string) Member {
 			if len(f) >= 2 {
 				m.LogPath = f[1]
 			}
+		case "keptfrom":
+			if t, err := time.Parse(time.RFC3339, strings.Join(f[1:], " ")); err == nil {
+				m.KeptFrom = &t
+			}
+		case "unreadable":
+			if m.Err != "" {
+				m.Err += ", "
+			}
+			m.Err += "cannot read " + strings.Join(f[1:], " ")
 		case "nofiles":
 			m.NoFiles = true
 		case "free":
@@ -126,6 +150,28 @@ func Run(ctx context.Context, r remote.Remote, hosts []string, auditDir, manifes
 		res.Members = append(res.Members, m)
 	}
 	return res
+}
+
+// Failed is an error naming the members that could not be measured, or nil.
+func (r Result) Failed() error {
+	var bad []string
+	for _, m := range r.Members {
+		if m.Err != "" {
+			bad = append(bad, m.Host)
+		}
+	}
+	if len(bad) == 0 {
+		return nil
+	}
+	return fmt.Errorf("could not measure %d of %d members: %s", len(bad), len(r.Members), strings.Join(bad, ", "))
+}
+
+// kept is the part of the window m's log still covers, which its rates are based on.
+func (r Result) kept(m Member) time.Duration {
+	if m.KeptFrom != nil {
+		return r.To.Sub(*m.KeptFrom)
+	}
+	return r.To.Sub(r.From)
 }
 
 // RetentionDays estimates how many days of audit log a member keeps at the measured
@@ -154,18 +200,24 @@ func (m Member) RetentionDays(window time.Duration) (days float64, bound string)
 // Markdown renders the result as a per-member table plus the top writers.
 func (r Result) Markdown(top int) string {
 	var b strings.Builder
-	w := r.To.Sub(r.From)
-	fmt.Fprintf(&b, "Audit volume %s to %s UTC (%s)\n\n", r.From.Format("2006-01-02 15:04"), r.To.Format("15:04"), w)
+	fmt.Fprintf(&b, "Audit volume %s to %s UTC (%s)\n\n", r.From.Format("2006-01-02 15:04"), r.To.Format("15:04"), r.To.Sub(r.From))
 	b.WriteString("| member | events | MB | MB/day | retention |\n|---|---:|---:|---:|---|\n")
-	var te, tb int64
+	var te, tb, tday int64
+	total, measured, warnings := "total", 0, ""
 	users := map[string]int64{}
 	for _, m := range r.Members {
 		if m.Err != "" {
 			fmt.Fprintf(&b, "| %s | error: %s | | | |\n", m.Host, m.Err)
 			continue
 		}
+		w := r.kept(m)
+		measured++
 		te += m.Events
 		tb += m.Bytes
+		tday += perDay(m.Bytes, w)
+		if m.KeptFrom != nil {
+			warnings += fmt.Sprintf("Warning: the log on %s starts at %s UTC, after the window start, so its counts are low. MB/day and retention use the time the log covers.\n\n", m.Host, m.KeptFrom.UTC().Format("2006-01-02 15:04:05"))
+		}
 		for u, n := range m.Users {
 			users[u] += n
 		}
@@ -179,7 +231,10 @@ func (r Result) Markdown(top int) string {
 		}
 		fmt.Fprintf(&b, "| %s | %d | %.1f | %.0f | %s |\n", m.Host, m.Events, mb(m.Bytes), mb(perDay(m.Bytes, w)), ret)
 	}
-	fmt.Fprintf(&b, "| total | %d | %.1f | %.0f | |\n\n", te, mb(tb), mb(perDay(tb, w)))
+	if measured < len(r.Members) {
+		total = fmt.Sprintf("total of %d of %d members", measured, len(r.Members))
+	}
+	fmt.Fprintf(&b, "| %s | %d | %.1f | %.0f | |\n\n%s", total, te, mb(tb), mb(tday), warnings)
 	type kv struct {
 		k string
 		v int64

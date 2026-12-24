@@ -15,6 +15,9 @@ import (
 type FileResult struct {
 	Path        string   `json:"path"`
 	Changed     bool     `json:"changed"`
+	Missing     bool     `json:"missing,omitempty"` // neither before nor after
+	Created     bool     `json:"created,omitempty"`
+	Deleted     bool     `json:"deleted,omitempty"`
 	Added       []string `json:"added,omitempty"`
 	Removed     []string `json:"removed,omitempty"`
 	SHA256After string   `json:"sha256After"`
@@ -52,14 +55,33 @@ func (r Result) Summary() []string {
 	var out []string
 	for _, f := range r.Files {
 		switch {
+		case f.Missing:
+			out = append(out, fmt.Sprintf("%s: still does not exist", f.Path))
+		case f.Deleted:
+			out = append(out, fmt.Sprintf("%s: removed", f.Path))
 		case !f.Changed:
 			out = append(out, fmt.Sprintf("%s: unchanged", f.Path))
 		default:
-			s := fmt.Sprintf("%s: +%d/-%d lines, sha256 %s", f.Path, len(f.Added), len(f.Removed), short(f.SHA256After))
+			how := ""
+			if f.Created {
+				how = "created, "
+			}
+			s := fmt.Sprintf("%s: %s+%d/-%d lines, sha256 %s", f.Path, how, len(f.Added), len(f.Removed), short(f.SHA256After))
 			if f.CountBefore != nil && f.CountAfter != nil {
 				s += fmt.Sprintf(", count %d -> %d", *f.CountBefore, *f.CountAfter)
 			}
 			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// Created lists the files the apply created. The snapshots cannot undo those.
+func (r Result) Created() []string {
+	var out []string
+	for _, f := range r.Files {
+		if f.Created {
+			out = append(out, f.Path)
 		}
 	}
 	return out
@@ -70,6 +92,37 @@ func short(s string) string {
 		return s[:8]
 	}
 	return s
+}
+
+// CheckIn is Check for a file that may be missing from before or after. A file the spec
+// lets change may be created; its old content counts as empty. None may be removed.
+func CheckIn(fe *spec.FileExpect, before, after map[string]string) FileResult {
+	b, had := before[fe.Path]
+	a, has := after[fe.Path]
+	r := Check(fe, b, a)
+	switch {
+	case had && has:
+		return r
+	case had:
+		r.Deleted = true
+		r.Problems = []string{"removed by the apply"}
+	case has:
+		r.Created = true
+		if fe.Change == spec.ChangeUnchanged {
+			r.Problems = []string{"created but expected unchanged" + describe(r)}
+		}
+	default:
+		r.Missing = true
+		// Most likely a mistyped path: the file that did change was never looked at.
+		if fe.Change == spec.ChangeAllowed {
+			r.Problems = []string{"does not exist before or after the apply; correct the path or take it out"}
+		}
+	}
+	r.Changed = had || has
+	if !has {
+		r.SHA256After = ""
+	}
+	return r
 }
 
 // Check evaluates one file. before and after are the full file contents.

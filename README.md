@@ -7,7 +7,8 @@ apiserver flag, an admission config) and applies it to one control-plane member 
 time. Around each member it takes a snapshot, runs your apply command, compares every
 changed line with what you declared, and checks that the components really
 restarted and are Ready. Then it holds before the next member. Any change you did not
-declare stops the rollout with the originals still on disk.
+declare, in a file you listed or in any other static-pod manifest, stops the rollout
+with the originals still on disk.
 
 It is for bare-metal and other self-managed clusters built with kubeadm or
 Kubespray: GPU clouds and platform teams that own the control plane and have to roll
@@ -49,8 +50,10 @@ For the whole run:
 
 1. **Preflight** (read-only): the API is ready; every member's node is Ready; every
    component in `expect.restart` is Ready on every member; each file in the gate is
-   readable; `count.before` holds on every member; with Ansible, each member's host
-   resolves to exactly one inventory host. With `members.leaseLast` set, the lease
+   readable (one the spec lists as `allowed` or `required` may not exist yet; `plan`
+   says so, and the gate refuses it if the apply does not create it); `count.before`
+   holds on every member; with Ansible, each member's host resolves to exactly one
+   inventory host. With `members.leaseLast` set, the lease
    holder (a kube-vip VIP, say) is ordered last, and preflight refuses a lease that is
    missing or held by a name that is not a member.
 2. **Prepare**, once (optional): for example, refresh Kubespray's fact cache.
@@ -63,21 +66,27 @@ For each member, in order:
    fails, the run stops with the member left pending, and a rerun continues once the
    cluster is healthy. On resume, the lease is read again, and the run refuses if it
    moved to a pending member that is not last.
-4. **Snapshot** each gated file to `snapshotDir` on the member (atomic copy). A retry
+4. **Snapshot** each gated file (the ones in `expect.files` and everything else in
+   `/etc/kubernetes/manifests`) to `snapshotDir` on the member (atomic copy). A retry
    or resume keeps the first copy, so the snapshot is always the original; a copy left
-   by another run is refused.
+   by another run is refused, on `--retry-failed` too, until you move it aside.
 5. **Apply**: your command, with `{{host}}`/`{{node}}` naming the one member.
 6. **Gate**: diff each file against its snapshot. `unchanged` files must not change;
-   `allowed`/`required` files may only change lines matching `allow`; optional
-   `sha256` and line `count` checks.
+   `allowed`/`required` files may only change lines matching `allow`, or any line when
+   `allow` is empty (`plan` says so); optional `sha256` and line `count` checks. A
+   manifest the spec does not list must not change, appear or go away. Other files the
+   spec does not list are not checked, except those an earlier spec of the same run
+   listed. A file that did not exist counts as empty before the apply, so a change can
+   add a static pod if the spec lists its manifest. No gated file may be removed.
 7. **Restart check**: each component in `expect.restart` must be Ready with a start
    time at or after the last write to any changed file (node clock against node
    file times), so a process that started before the final config landed does not
    count. A change that leaves the manifest identical, like a policy-only edit, still
    has to show a fresh process. Then the step 3 health check runs again on all members.
-8. **Watch** (watched members): node readiness and the lease holder sampled during
-   the apply, so the report shows whether anything flapped. With
-   `watch.failOnNotReady`, a node that went NotReady fails the member.
+8. **Watch** (watched members): node readiness and the lease holder sampled before
+   the apply, every `watch.interval` during it and once at the end, so the report shows
+   whether anything flapped. With `watch.failOnNotReady`, a node that went NotReady
+   fails the member.
 9. **Hold** before the next member: `exit` (stop with code 3; rerun to continue),
    `prompt`, `command` (exit 0 continues; wire it to an approval, a ticket or a
    chat message; it gets `PLANESTEP_RUN`, `PLANESTEP_PREV` and `PLANESTEP_NEXT` in
@@ -87,7 +96,28 @@ Every step is journaled to `--state` (default `.planestep/`, files mode 0600), a
 lock there stops two runs of the same rollout at once. A held or interrupted run
 (Ctrl-C, a lost connection) resumes from the journal; the interrupted member is redone
 against its original snapshot. A member that failed a check stays failed until
-`--retry-failed`. A timeout or interrupt stops the apply command's whole process
+`--retry-failed`.
+
+**Editing the spec part-way.** Once a run has started a member, `run` and `plan` refuse
+any other spec, an edited copy of the same one included: a new run would take the files
+already changed for the originals. There are two ways on:
+
+- `planestep run -f SPEC --resume RUN` goes on with that run under the edited spec (say,
+  with a wider `allow`). Every member is done again from the first, against the
+  originals the run saved, and the report notes the edit. Plain reruns continue from
+  there. `plan` takes `--resume` too. Preflight runs again, so restore a member whose
+  apiserver is down from its snapshots first.
+- If you rolled the members back or finished by hand, move the run's journal
+  (`<state>/RUN.json`) to `<state>/archive/`.
+
+A journal that cannot be read blocks as well. Runs on other clusters do not: a journal
+records the UID of its cluster's `kube-system` namespace. One without it (from an older
+version, or a kubeconfig that cannot read the namespace) blocks every cluster, so give the
+other clusters their own `--state` until that run is done. The check covers one state
+directory, so always use the same `--state` for a cluster; the default is relative to the
+current directory.
+
+A timeout or interrupt stops the apply command's whole process
 group, so no stray `ansible-playbook` keeps working on the node.
 
 ## Safety properties
@@ -102,7 +132,9 @@ group, so no stray `ansible-playbook` keeps working on the node.
   journal, logs and lock.
 - Undeclared change stops the run before the next member, with the original files in
   the snapshot directory. Rollback is copying them back (`cat x.pre > x`, which the
-  kubelet picks up for manifests).
+  kubelet picks up for manifests), removing the files that did not exist before (the
+  refusal and the report name them; they have no `.pre`), then archiving the run's
+  journal and, with `--lease`, [freeing the Lease](#self-service).
 - Refuses single-member control planes.
 - Reads with `kubectl` and Ansible ad hoc or SSH; no agent on the nodes, nothing
   installed.
@@ -123,8 +155,8 @@ end-to-end test runs. Fields:
 | `members.first`, `members.last`, `members.leaseLast` | ordering |
 | `prepare` | run once before the first member |
 | `apply` | the change for one member; `{{host}}`, `{{node}}`, `{{run}}` are expanded |
-| `expect.files[]` | `path`, `change` (unchanged/allowed/required), `allow` (regexps), `sha256`, `count` |
-| `expect.restart` | static-pod components that must restart, e.g. `kube-apiserver` |
+| `expect.files[]` | `path`, `change` (unchanged/allowed/required), `allow` (regexps; without it any line may change), `sha256`, `count`. Manifests not listed count as `unchanged` |
+| `expect.restart` | static-pod components that must restart, e.g. `kube-apiserver`. They must be running before the apply, so do not list a pod the change adds |
 | `hold.mode` | `exit` (default), `prompt`, `command`, `none` |
 | `watch.nodes` | `last` (default), `all`, or node names |
 | `hooks.event` | gets one JSON object per event on stdin |
@@ -134,9 +166,11 @@ end-to-end test runs. Fields:
 
 `planestep measure` counts audit events per member over a window, by user, with
 `awk` on the node (logs never leave the host). It finds the log and its rotated
-copies from the apiserver's `--audit-log-path`, and reads the `--audit-log-max*` flags
+copies, gzipped or not, from the apiserver's `--audit-log-path`, and reads the `--audit-log-max*` flags
 to estimate retention: `(maxbackup+1) x maxsize`, capped by `maxage`; a zero
-`maxbackup` or `maxsize` means no file limit, so only `maxage` bounds it. `--settled` picks the first whole hour after the run finished, which avoids
+`maxbackup` or `maxsize` means no file limit, so only `maxage` bounds it. If the start
+of the window has already rotated out it warns and bases the rates on what is left. A
+host or log it cannot read is reported, left out of the total, and makes it exit 1. `--settled` picks the first whole hour after the run finished, which avoids
 the burst of a fresh apiserver.
 
 ## Tests
@@ -229,8 +263,18 @@ Safety on top of Stage 1:
   dies holding the Lease, the next pass on the same machine takes it back instead
   of waiting out its duration (the Lease identity carries the host name and process
   ID; give each machine its own `--holder`, as the default does). A manual `planestep run --lease planestep-system/planestep`
-  takes the same Lease and keeps it while the run is held between members (up to
-  2h; rerun within that), so manual and self-service runs exclude each other.
+  takes the same Lease, so manual and self-service runs exclude each other, and so
+  do two manual runs with different state directories. It gives the Lease
+  back when the run is done, or stopped before starting a member. A run that stops
+  part-way (held, refused, failed, interrupted) keeps it: go on with the same
+  `--state` and `--lease`. The Lease lapses 2h after it was last renewed, so do
+  not leave a run part-way for longer.
+- **Freeing a Lease by hand.** After a crash or a rollback, the Lease stays with the
+  old run until it lapses. If you can go on with that run, do: it takes its own
+  Lease back at once. If you rolled it back or finished it by hand, check that no
+  `planestep` is still working on the cluster, archive the run's journal, then
+  `kubectl -n planestep-system delete lease planestep`. The next run creates it
+  again.
 - **Windows bind every member.** The window and the request (`suspend`, deletion)
   are checked again before each member, not only at the start. A member that has
   started finishes, so size `memberWindowLeft` to your longest member.

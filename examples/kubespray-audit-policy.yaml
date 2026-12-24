@@ -37,11 +37,13 @@ expect:
       change: allowed
       allow:
         - '^\s*- --audit-log-maxbackup=\d+$'
+    # No allow here, so any line of the policy may change; count is the only check. To
+    # pin the result, add allow or the sha256 of the policy you reviewed.
     - path: /etc/kubernetes/audit-policy/apiserver-audit-policy.yaml
       change: required
       count: {pattern: '^\s*- level:', before: 8, after: 11}
-    - path: /etc/kubernetes/manifests/kube-controller-manager.yaml
-    - path: /etc/kubernetes/manifests/kube-scheduler.yaml
+    # Every other file in /etc/kubernetes/manifests (etcd, scheduler, ...) must stay
+    # unchanged without being listed. List one with `change: allowed` if it may change.
   # A policy-only change leaves the manifest identical; the restart check is what
   # proves the new policy is loaded.
   restart: [kube-apiserver]

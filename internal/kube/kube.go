@@ -184,6 +184,20 @@ func (c *Client) LeaseHolder(ctx context.Context, ref spec.LeaseRef) (string, er
 	return strings.TrimSpace(string(b)), nil
 }
 
+// ClusterID is the UID of the kube-system namespace. It names the cluster itself, where
+// a kubeconfig path or context can be renamed or reused.
+func (c *Client) ClusterID(ctx context.Context) (string, error) {
+	b, err := c.kubectl(ctx, "get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}")
+	if err != nil {
+		return "", err
+	}
+	id := strings.TrimSpace(string(b))
+	if id == "" {
+		return "", fmt.Errorf("namespace kube-system has no UID")
+	}
+	return id, nil
+}
+
 // Readyz asks the API server (through whatever endpoint the kubeconfig names).
 func (c *Client) Readyz(ctx context.Context) error {
 	b, err := c.kubectl(ctx, "get", "--raw", "/readyz")

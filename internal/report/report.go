@@ -19,6 +19,9 @@ func Markdown(j *journal.Journal) string {
 	}
 	fmt.Fprintf(&b, "## %s (run %s, %s)\n\n", nonEmpty(j.Name, "control-plane rollout"), j.RunID, status)
 	fmt.Fprintf(&b, "- Spec sha256 `%s`, snapshots in `%s` on each member.\n", short(j.SpecSHA256, 12), j.SnapshotDir)
+	for _, ed := range j.SpecEdits {
+		fmt.Fprintf(&b, "- Spec edited during the run, %s (was sha256 `%s`); every member was redone under the new one.\n", ed.At.Format("2006-01-02 15:04 UTC"), short(ed.From, 12))
+	}
 	fmt.Fprintf(&b, "- Nodes before: %s.\n", j.Before)
 	if j.LeaseHolder != "" {
 		fmt.Fprintf(&b, "- Lease holder before: %s (went last).\n", j.LeaseHolder)
@@ -46,6 +49,24 @@ func Markdown(j *journal.Journal) string {
 			g += "<br>**" + m.Error + "**"
 		}
 		fmt.Fprintf(&b, "| %d | %s | %s | %s | %s | %s |\n", i+1, m.Node, m.State, fin, strings.Join(rs, ", "), g)
+	}
+	created := map[string][]string{}
+	for _, m := range j.Members {
+		paths := m.Absent // an apply that stopped before the gate may have created them
+		if m.Gate != nil {
+			paths = m.Gate.Created()
+		}
+		for _, p := range paths {
+			created[p] = append(created[p], m.Node)
+		}
+	}
+	paths := make([]string, 0, len(created))
+	for p := range created {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		fmt.Fprintf(&b, "\n`%s` did not exist before on %s. The snapshots have no copy: to roll back, remove it.\n", p, strings.Join(created[p], ", "))
 	}
 	for _, m := range j.Members {
 		if len(m.Watch) == 0 {

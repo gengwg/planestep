@@ -234,7 +234,8 @@ func (r *Reconciler) lockLocal() (func(), error) {
 // unfinishedRun finds a journal that changed some members and did not finish,
 // other than the active request's own. While one exists the control plane may
 // be partly changed, so no new request starts until the operator has checked
-// the cluster and moved that directory into archive/.
+// the cluster and moved that directory into archive/. One that cannot be read
+// counts as unfinished.
 func (r *Reconciler) unfinishedRun(active *Request) string {
 	own := ""
 	if active != nil {
@@ -246,16 +247,13 @@ func (r *Reconciler) unfinishedRun(active *Request) string {
 		if d == own {
 			continue
 		}
-		files, _ := filepath.Glob(filepath.Join(d, "*.json"))
-		for _, f := range files {
-			j, err := journal.Load(f)
-			if err != nil || j == nil || j.Done != nil {
-				continue
-			}
-			for _, m := range j.Members {
-				if m.State != journal.StatePending {
-					return f
-				}
+		runs, err := journal.List(d)
+		if err != nil {
+			return err.Error()
+		}
+		for _, j := range runs {
+			if j.Done == nil && len(j.Started()) > 0 {
+				return j.File()
 			}
 		}
 	}
@@ -370,7 +368,7 @@ func (r *Reconciler) decide(q *Request, now time.Time, active *Request, blocked 
 		return set(PhasePending, "Queued", "waiting for "+active.Metadata.Name+" to finish")
 	}
 	if blocked != "" {
-		return set(PhasePending, "Blocked", fmt.Sprintf("an unfinished run left the control plane partly changed (journal %s); the operator checks the cluster and moves that directory to %s to unblock",
+		return set(PhasePending, "Blocked", fmt.Sprintf("an unfinished run left the control plane partly changed, or its journal cannot be read (journal %s); the operator checks the cluster and moves that directory to %s to unblock",
 			blocked, filepath.Join(r.dirAbs, "archive")))
 	}
 	return st, true
