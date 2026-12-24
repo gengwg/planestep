@@ -28,6 +28,7 @@ type Member struct {
 	Started   *time.Time           `json:"started,omitempty"`
 	Finished  *time.Time           `json:"finished,omitempty"`
 	NodeClock *time.Time           `json:"nodeClock,omitempty"` // node time at the first snapshot; nil means the originals are not saved yet
+	Files     []string             `json:"files,omitempty"`     // every path copied at the first snapshot
 	Gate      *gate.Result         `json:"gate,omitempty"`
 	Restarted map[string]time.Time `json:"restarted,omitempty"`
 	Watch     []WatchSample        `json:"watch,omitempty"`

@@ -24,6 +24,7 @@ import (
 
 const manifestPath = "/etc/kubernetes/manifests/kube-apiserver.yaml"
 const policyPath = "/etc/kubernetes/audit-policy.yaml"
+const etcdPath = "/etc/kubernetes/manifests/etcd.yaml" // on every member, not in the spec
 
 // sim is a three-member cluster with files per host and apiserver start times.
 type sim struct {
@@ -48,6 +49,7 @@ func newSim() *sim {
 		s.files[n] = map[string]string{
 			manifestPath: "    - kube-apiserver\n    - --audit-log-maxbackup=10\n    - --etcd-certfile=/pki/" + n + ".pem\n",
 			policyPath:   "rules:\n  - level: Metadata\n  - level: None\n",
+			etcdPath:     "    - etcd\n    - --quota-backend-bytes=2147483648\n",
 		}
 		s.started[n] = time.Now().Add(-48 * time.Hour)
 	}
@@ -67,6 +69,7 @@ func newSim() *sim {
 }
 
 var fileRe = regexp.MustCompile(`printf '==FILE %s\\n' '([^']+)'`)
+var copyRe = regexp.MustCompile(`cp -p '([^']+)' '([^']+)\.tmp'`)
 
 func (s *sim) run(c execx.Cmd) (execx.Result, error) {
 	s.mu.Lock()
@@ -109,19 +112,20 @@ func (s *sim) run(c execx.Cmd) (execx.Result, error) {
 		var out strings.Builder
 		switch {
 		case strings.Contains(script, "NODECLOCK"):
-			dir := regexp.MustCompile(`D='([^']+)'`).FindStringSubmatch(script)[1]
-			for _, p := range []string{manifestPath, policyPath} {
-				dst := dir + "/" + snapName(p)
-				old, have := s.files[host][dst]
-				if !strings.Contains(script, "STALE_SNAPSHOT") {
-					continue // a retry copies nothing
+			for _, m := range copyRe.FindAllStringSubmatch(script, -1) {
+				if old, have := s.files[host][m[2]]; have && old != s.files[host][m[1]] {
+					return execx.Result{Stdout: []byte(host + " | FAILED | rc=3 >>\nSTALE_SNAPSHOT " + m[2] + "\n")}, fmt.Errorf("rc 3")
 				}
-				if have && old != s.files[host][p] {
-					return execx.Result{Stdout: []byte(host + " | FAILED | rc=3 >>\nSTALE_SNAPSHOT " + dst + "\n")}, fmt.Errorf("rc 3")
-				}
-				s.files[host][dst] = s.files[host][p]
+				s.files[host][m[2]] = s.files[host][m[1]]
 			}
 			fmt.Fprintf(&out, "NODECLOCK %d\n", time.Now().Add(-time.Second).Unix())
+		case strings.Contains(script, "find "):
+			for p := range s.files[host] {
+				if strings.HasPrefix(p, manifestDir+"/") {
+					fmt.Fprintln(&out, p)
+				}
+			}
+			fmt.Fprintln(&out, "==END")
 		case strings.Contains(script, "==FILE"):
 			for _, m := range fileRe.FindAllStringSubmatch(script, -1) {
 				c, have := s.files[host][m[1]]
@@ -287,6 +291,93 @@ func TestGateRefusalStopsTheRollout(t *testing.T) {
 	}
 }
 
+func TestUnlistedManifestIsUnchanged(t *testing.T) {
+	const extra = manifestDir + "/debug.yaml"
+	for name, tc := range map[string]struct {
+		apply func(files map[string]string)
+		want  string
+	}{
+		"edited":  {func(f map[string]string) { f[etcdPath] = strings.Replace(f[etcdPath], "2147483648", "8589934592", 1) }, etcdPath + ": changed but expected unchanged"},
+		"added":   {func(f map[string]string) { f[extra] = "kind: Pod\n" }, extra + ": changed but expected unchanged"},
+		"removed": {func(f map[string]string) { delete(f, etcdPath) }, "no such file " + etcdPath},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sm, state := newSim(), t.TempDir()
+			edit := sm.applyEdit
+			sm.applyEdit = func(host, path, c string) string {
+				if path == manifestPath {
+					tc.apply(sm.files[host])
+				}
+				return edit(host, path, c)
+			}
+			y := specYAML("hold: {mode: none}\n")
+			for i, retry := range []bool{false, true} {
+				e := engine(t, sm, y, state)
+				e.opt.RetryFailed = retry
+				if err := e.Run(context.Background()); err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("attempt %d: want %q, got %v", i+1, tc.want, err)
+				}
+			}
+			if strings.Join(sm.applied, ",") != "cp-b,cp-b" {
+				t.Fatalf("only the first member may be touched: %v", sm.applied)
+			}
+		})
+	}
+}
+
+// A member started by a version that did not record its files has no copy of the
+// unlisted manifests: say so rather than take the current ones for the originals.
+func TestMissingOriginalRefused(t *testing.T) {
+	sm, state := newSim(), t.TempDir()
+	edit := sm.applyEdit
+	sm.applyEdit = func(_, _, c string) string { return c }
+	y := specYAML("hold: {mode: none}\n")
+	if err := engine(t, sm, y, state).Run(context.Background()); Code(err) != ExitGate {
+		t.Fatalf("first: %v", err)
+	}
+	j, err := engine(t, sm, y, state).Journal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	j.Members[0].Files = nil
+	if err := j.Save(); err != nil {
+		t.Fatal(err)
+	}
+	orig := j.SnapshotDir + "/" + snapName(etcdPath)
+	delete(sm.files["cp-b"], orig)
+	sm.applyEdit = edit
+	e := engine(t, sm, y, state)
+	e.opt.RetryFailed = true
+	if err := e.Run(context.Background()); err == nil || !strings.Contains(err.Error(), orig) || len(sm.applied) != 1 {
+		t.Fatalf("want a refusal naming the missing original: %v %v", err, sm.applied)
+	}
+	sm.files["cp-b"][orig] = sm.files["cp-b"][etcdPath]
+	if err := e.Run(context.Background()); err != nil {
+		t.Fatalf("once the original is put there: %v", err)
+	}
+}
+
+func TestManifestsScript(t *testing.T) {
+	dir := t.TempDir()
+	for _, f := range []string{"etcd.yaml", ".hidden.yaml", "old.yaml~"} {
+		if err := os.WriteFile(filepath.Join(dir, f), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	os.Mkdir(filepath.Join(dir, "sub"), 0o700)
+	os.Symlink(filepath.Join(dir, "etcd.yaml"), filepath.Join(dir, "link.yaml"))
+	e := engine(t, newSim(), specYAML(""), t.TempDir())
+	e.rem = shRemote{}
+	got, err := e.manifests(context.Background(), "cp-a", dir)
+	want := []string{dir + "/etcd.yaml", dir + "/link.yaml", dir + "/old.yaml~"}
+	if err != nil || strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Fatalf("what the kubelet reads: want %v, got %v %v", want, got, err)
+	}
+	if got, err := e.manifests(context.Background(), "cp-a", dir+"/none"); err != nil || len(got) != 0 {
+		t.Fatalf("no such directory: %v %v", got, err)
+	}
+}
+
 func TestNoRestartFails(t *testing.T) {
 	sm := newSim()
 	sm.applyRestart = false
@@ -357,6 +448,10 @@ func TestPlanIsReadOnly(t *testing.T) {
 	out := log.String()
 	if !strings.Contains(out, "1. cp-b") || !strings.Contains(out, "3. cp-a (host cp-a)  [watched]") || !strings.Contains(out, "preflight: ok") {
 		t.Fatal(out)
+	}
+	if !strings.Contains(out, policyPath+": required, any line may change") || strings.Contains(out, manifestPath+": required, any line") ||
+		!strings.Contains(out, "every other file in "+manifestDir+": unchanged") {
+		t.Fatalf("plan must say how much the gate lets through:\n%s", out)
 	}
 }
 

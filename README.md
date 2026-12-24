@@ -7,7 +7,8 @@ apiserver flag, an admission config) and applies it to one control-plane member 
 time. Around each member it takes a snapshot, runs your apply command, compares every
 changed line with what you declared, and checks that the components really
 restarted and are Ready. Then it holds before the next member. Any change you did not
-declare stops the rollout with the originals still on disk.
+declare, in a file you listed or in any other static-pod manifest, stops the rollout
+with the originals still on disk.
 
 It is for bare-metal and other self-managed clusters built with kubeadm or
 Kubespray: GPU clouds and platform teams that own the control plane and have to roll
@@ -63,13 +64,16 @@ For each member, in order:
    fails, the run stops with the member left pending, and a rerun continues once the
    cluster is healthy. On resume, the lease is read again, and the run refuses if it
    moved to a pending member that is not last.
-4. **Snapshot** each gated file to `snapshotDir` on the member (atomic copy). A retry
+4. **Snapshot** each gated file (the ones in `expect.files` and everything else in
+   `/etc/kubernetes/manifests`) to `snapshotDir` on the member (atomic copy). A retry
    or resume keeps the first copy, so the snapshot is always the original; a copy left
    by another run is refused, on `--retry-failed` too, until you move it aside.
 5. **Apply**: your command, with `{{host}}`/`{{node}}` naming the one member.
 6. **Gate**: diff each file against its snapshot. `unchanged` files must not change;
-   `allowed`/`required` files may only change lines matching `allow`; optional
-   `sha256` and line `count` checks.
+   `allowed`/`required` files may only change lines matching `allow`, or any line when
+   `allow` is empty (`plan` says so); optional `sha256` and line `count` checks. A
+   manifest the spec does not list must not change, appear or go away. Other files the
+   spec does not list are not checked.
 7. **Restart check**: each component in `expect.restart` must be Ready with a start
    time at or after the last write to any changed file (node clock against node
    file times), so a process that started before the final config landed does not
@@ -124,7 +128,7 @@ end-to-end test runs. Fields:
 | `members.first`, `members.last`, `members.leaseLast` | ordering |
 | `prepare` | run once before the first member |
 | `apply` | the change for one member; `{{host}}`, `{{node}}`, `{{run}}` are expanded |
-| `expect.files[]` | `path`, `change` (unchanged/allowed/required), `allow` (regexps), `sha256`, `count` |
+| `expect.files[]` | `path`, `change` (unchanged/allowed/required), `allow` (regexps; without it any line may change), `sha256`, `count`. Manifests not listed count as `unchanged` |
 | `expect.restart` | static-pod components that must restart, e.g. `kube-apiserver` |
 | `hold.mode` | `exit` (default), `prompt`, `command`, `none` |
 | `watch.nodes` | `last` (default), `all`, or node names |

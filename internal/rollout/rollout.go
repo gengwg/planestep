@@ -293,6 +293,45 @@ func (e *Engine) paths() []string {
 	return out
 }
 
+// manifestDir is where kubeadm and Kubespray put static pods. Every file in it is
+// gated, listed in the spec or not.
+const manifestDir = "/etc/kubernetes/manifests"
+
+// manifests lists the files in dir that the kubelet would run: it follows symlinks
+// and skips dotfiles. A host without dir has none.
+func (e *Engine) manifests(ctx context.Context, host, dir string) ([]string, error) {
+	q := remote.Quote(dir)
+	out, err := e.rem.Shell(ctx, host, fmt.Sprintf("set -eu\nif [ -d %s ]; then find -L %s -maxdepth 1 -type f ! -name '.*'; fi\necho ==END\n", q, q))
+	if err != nil {
+		return nil, err
+	}
+	var files []string
+	for _, l := range strings.Split(out, "\n") {
+		l = strings.TrimRight(l, "\r")
+		if l == "==END" {
+			sort.Strings(files)
+			return files, nil
+		}
+		if strings.HasPrefix(l, dir+"/") {
+			files = append(files, l)
+		}
+	}
+	return nil, fmt.Errorf("list %s on %s: output cut short", dir, host)
+}
+
+// union returns a followed by what only b has.
+func union(a, b []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, p := range append(append([]string{}, a...), b...) {
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // readFiles reads whole files from a host, base64-encoded in transit so bytes survive.
 func (e *Engine) readFiles(ctx context.Context, host string, paths []string) (map[string]string, error) {
 	f, _, err := e.readFilesMeta(ctx, host, paths)
@@ -441,6 +480,8 @@ func (e *Engine) printPlan(p *Preflight, runID string) {
 		s := "  " + f.Path + ": " + f.Change
 		if len(f.Allow) > 0 {
 			s += ", allowed lines " + strings.Join(f.Allow, " | ")
+		} else if f.Change != spec.ChangeUnchanged && f.SHA256 == "" {
+			s += ", any line may change"
 		}
 		if f.Count != nil {
 			s += fmt.Sprintf(", count %q", f.Count.Pattern)
@@ -453,6 +494,7 @@ func (e *Engine) printPlan(p *Preflight, runID string) {
 		}
 		fmt.Fprintln(w, s)
 	}
+	fmt.Fprintf(w, "  every other file in %s: unchanged\n", manifestDir)
 	if len(e.s.Expect.Restart) > 0 {
 		fmt.Fprintf(w, "  must restart: %s\n", strings.Join(e.s.Expect.Restart, ", "))
 	}
@@ -741,7 +783,21 @@ func (e *Engine) member(ctx context.Context, j *journal.Journal, m *journal.Memb
 	e.event(j, m, "member-start", "starting "+m.Node)
 
 	fresh := m.NodeClock == nil
-	clock, err := e.snapshot(ctx, m.Host, j.SnapshotDir, e.paths(), fresh)
+	had := m.Files
+	if had == nil {
+		var err error
+		if had, err = e.manifests(ctx, m.Host, manifestDir); err != nil {
+			if ctx.Err() != nil {
+				return interrupted("snapshot")
+			}
+			return failMember(ExitError, "list manifests: %v", err)
+		}
+		if len(had) == 0 {
+			e.logf("note: no files in %s on %s; only the files listed in the spec are checked", manifestDir, m.Host)
+		}
+	}
+	paths := union(e.paths(), had)
+	clock, err := e.snapshot(ctx, m.Host, j.SnapshotDir, paths, fresh)
 	if err != nil {
 		if ctx.Err() != nil {
 			return interrupted("snapshot")
@@ -752,12 +808,12 @@ func (e *Engine) member(ctx context.Context, j *journal.Journal, m *journal.Memb
 	// write to a changed file (see restartSince). It also records that the originals
 	// are in place, so it must reach the disk before anything is applied.
 	if fresh {
-		m.NodeClock = &clock
+		m.NodeClock, m.Files = &clock, paths
 		if err := j.Save(); err != nil {
 			return err
 		}
 	}
-	before, err := e.readSnapshot(ctx, m.Host, j.SnapshotDir)
+	before, err := e.readSnapshot(ctx, m.Host, j.SnapshotDir, paths)
 	if err != nil {
 		if ctx.Err() != nil {
 			return interrupted("snapshot")
@@ -796,7 +852,13 @@ func (e *Engine) member(ctx context.Context, j *journal.Journal, m *journal.Memb
 		return failMember(ExitError, "apply failed: %v (log %s)", err, logPath)
 	}
 
-	after, mtimes, err := e.readFilesMeta(ctx, m.Host, e.paths())
+	var after map[string]string
+	var mtimes map[string]time.Time
+	has, err := e.manifests(ctx, m.Host, manifestDir)
+	if err == nil {
+		paths = union(paths, has)
+		after, mtimes, err = e.readFilesMeta(ctx, m.Host, paths)
+	}
 	if err != nil {
 		stop()
 		if ctx.Err() != nil {
@@ -808,6 +870,9 @@ func (e *Engine) member(ctx context.Context, j *journal.Journal, m *journal.Memb
 	for i := range e.s.Expect.Files {
 		fe := &e.s.Expect.Files[i]
 		g.Files = append(g.Files, gate.Check(fe, before[fe.Path], after[fe.Path]))
+	}
+	for _, p := range paths[len(e.s.Expect.Files):] { // the listed files come first
+		g.Files = append(g.Files, gate.Check(&spec.FileExpect{Path: p, Change: spec.ChangeUnchanged}, before[p], after[p]))
 	}
 	m.Gate = &g
 	for _, l := range g.Summary() {
@@ -878,9 +943,9 @@ func restartSince(clock time.Time, g gate.Result, mtimes map[string]time.Time) t
 	return since
 }
 
-func (e *Engine) readSnapshot(ctx context.Context, host, dir string) (map[string]string, error) {
-	snap := make([]string, 0, len(e.s.Expect.Files))
-	for _, p := range e.paths() {
+func (e *Engine) readSnapshot(ctx context.Context, host, dir string, paths []string) (map[string]string, error) {
+	snap := make([]string, 0, len(paths))
+	for _, p := range paths {
 		snap = append(snap, dir+"/"+snapName(p))
 	}
 	raw, err := e.readFiles(ctx, host, snap)
@@ -888,7 +953,7 @@ func (e *Engine) readSnapshot(ctx context.Context, host, dir string) (map[string
 		return nil, err
 	}
 	out := map[string]string{}
-	for _, p := range e.paths() {
+	for _, p := range paths {
 		out[p] = raw[dir+"/"+snapName(p)]
 	}
 	return out, nil

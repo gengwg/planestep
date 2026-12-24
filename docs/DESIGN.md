@@ -59,6 +59,10 @@ platform, and leaves the "when" to a hold hook now and to a request object later
   than the operator intended in ways a dry run does not show (certificate paths,
   volumes). Diffing the real files after the apply, on the first member, and stopping
   before the second, catches it at the cost of one member.
+- **Every manifest is gated, listed or not.** Renderers touch files the operator did not
+  think of, and a spec cannot list what nobody thought of. So everything in
+  `/etc/kubernetes/manifests` is snapshotted and must stay as it was unless the spec
+  says otherwise. A config file elsewhere has to be listed.
 - **Node clock for the restart check.** The pod's `startedAt` comes from the node's
   clock, so the bar it is compared with is node time too: the later of the node
   clock at the first snapshot and the modification time of the last changed file. A
