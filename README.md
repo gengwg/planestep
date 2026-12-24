@@ -92,7 +92,24 @@ Every step is journaled to `--state` (default `.planestep/`, files mode 0600), a
 lock there stops two runs of the same rollout at once. A held or interrupted run
 (Ctrl-C, a lost connection) resumes from the journal; the interrupted member is redone
 against its original snapshot. A member that failed a check stays failed until
-`--retry-failed`. A timeout or interrupt stops the apply command's whole process
+`--retry-failed`.
+
+**Editing the spec part-way.** Once a run has started a member, `run` and `plan` refuse
+any other spec, an edited copy of the same one included: a new run would take the files
+already changed for the originals. There are two ways on:
+
+- `planestep run -f SPEC --resume RUN` goes on with that run under the edited spec (say,
+  with a wider `allow`). Every member is done again from the first, against the
+  originals the run saved, and the report notes the edit. Plain reruns continue from
+  there. `plan` takes `--resume` too.
+- If you rolled the members back or finished by hand, move the run's journal
+  (`<state>/RUN.json`) to `<state>/archive/`.
+
+A journal that cannot be read blocks as well. The check covers one state directory, so
+always use the same `--state` for a cluster; the default is relative to the current
+directory.
+
+A timeout or interrupt stops the apply command's whole process
 group, so no stray `ansible-playbook` keeps working on the node.
 
 ## Safety properties
@@ -107,7 +124,7 @@ group, so no stray `ansible-playbook` keeps working on the node.
   journal, logs and lock.
 - Undeclared change stops the run before the next member, with the original files in
   the snapshot directory. Rollback is copying them back (`cat x.pre > x`, which the
-  kubelet picks up for manifests).
+  kubelet picks up for manifests), then archiving the run's journal.
 - Refuses single-member control planes.
 - Reads with `kubectl` and Ansible ad hoc or SSH; no agent on the nodes, nothing
   installed.

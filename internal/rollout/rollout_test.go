@@ -18,6 +18,7 @@ import (
 	"github.com/gengwg/planestep/internal/execx"
 	"github.com/gengwg/planestep/internal/journal"
 	"github.com/gengwg/planestep/internal/kube"
+	"github.com/gengwg/planestep/internal/remote"
 	"github.com/gengwg/planestep/internal/report"
 	"github.com/gengwg/planestep/internal/spec"
 )
@@ -375,6 +376,253 @@ func TestManifestsScript(t *testing.T) {
 	}
 	if got, err := e.manifests(context.Background(), "cp-a", dir+"/none"); err != nil || len(got) != 0 {
 		t.Fatalf("no such directory: %v %v", got, err)
+	}
+}
+
+// refused runs y until cp-b fails its gate on an etcd-certfile line the spec does not
+// allow, and returns the run's ID.
+func refused(t *testing.T, sm *sim, y, state string) string {
+	t.Helper()
+	edit := sm.applyEdit
+	sm.applyEdit = func(host, path, c string) string {
+		return strings.Replace(edit(host, path, c), "/pki/", "/other/", 1)
+	}
+	if err := engine(t, sm, y, state).Run(context.Background()); Code(err) != ExitGate || !strings.Contains(err.Error(), "etcd-certfile") {
+		t.Fatalf("setup: want a gate refusal, got %v", err)
+	}
+	j, err := engine(t, sm, y, state).Journal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return j.RunID
+}
+
+const narrow = `allow: ['^\s*- --audit-log-maxbackup=\d+$']`
+const wide = `allow: ['^\s*- --audit-log-maxbackup=\d+$', '^\s*- --etcd-certfile=']`
+
+func TestEditedSpecDoesNotStartOver(t *testing.T) {
+	y := specYAML("hold: {mode: none}\n")
+	edited := "# one more comment\n" + strings.Replace(y, ", before: 2, after: 3", "", 1)
+	start := func(t *testing.T) (*sim, string, string) {
+		sm, state := newSim(), t.TempDir()
+		return sm, state, refused(t, sm, y, state)
+	}
+	blocked := func(t *testing.T, sm *sim, y, state, want string) {
+		t.Helper()
+		n := len(sm.applied)
+		for _, retry := range []bool{false, true} {
+			e := engine(t, sm, y, state)
+			e.opt.RetryFailed = retry
+			if err := e.Run(context.Background()); err == nil || !strings.Contains(err.Error(), want) || len(sm.applied) != n {
+				t.Fatalf("retry-failed %v: want a refusal naming %q and nothing applied, got %v %v", retry, want, err, sm.applied)
+			}
+		}
+		if err := engine(t, sm, y, state).Plan(context.Background()); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("plan must refuse like run: %v", err)
+		}
+	}
+	t.Run("after a refusal", func(t *testing.T) {
+		sm, state, run := start(t)
+		blocked(t, sm, edited, state, run)
+	})
+	t.Run("while held", func(t *testing.T) {
+		sm, state := newSim(), t.TempDir()
+		held := specYAML("")
+		if err := engine(t, sm, held, state).Run(context.Background()); Code(err) != ExitHeld {
+			t.Fatal(err)
+		}
+		blocked(t, sm, edited, state, "unfinished")
+		if err := engine(t, sm, held, state).Run(context.Background()); Code(err) != ExitHeld || len(sm.applied) != 2 {
+			t.Fatalf("the spec edited back continues its own run: %v %v", err, sm.applied)
+		}
+	})
+	t.Run("interrupted before the first snapshot", func(t *testing.T) {
+		sm, state := newSim(), t.TempDir()
+		ctx, cancel := context.WithCancel(context.Background())
+		e := engine(t, sm, y, state)
+		e.opt.OnEvent = func(kind string, _ *journal.Journal, _ *journal.Member, _ string) {
+			if kind == "member-start" {
+				cancel()
+			}
+		}
+		e.run = &execx.Fake{Fn: func(c execx.Cmd) (execx.Result, error) {
+			if ctx.Err() != nil {
+				return execx.Result{}, ctx.Err()
+			}
+			return sm.run(c)
+		}}
+		e.rem = remote.New(e.s, e.run)
+		if err := e.Run(ctx); err == nil || !strings.Contains(err.Error(), "interrupted during snapshot") {
+			t.Fatal(err)
+		}
+		blocked(t, sm, edited, state, "unfinished")
+		if err := engine(t, sm, y, state).Run(context.Background()); err != nil {
+			t.Fatalf("the unedited spec resumes: %v", err)
+		}
+	})
+	t.Run("renamed journal", func(t *testing.T) {
+		sm, state, run := start(t)
+		renamed := filepath.Join(state, "old.json")
+		if err := os.Rename(journal.Path(state, run), renamed); err != nil {
+			t.Fatal(err)
+		}
+		blocked(t, sm, edited, state, renamed)
+		blocked(t, sm, y, state, renamed) // its own spec would start over too
+	})
+	t.Run("unreadable journal", func(t *testing.T) {
+		for name, body := range map[string]string{"empty": "", "torn": `{"runID": "2026`, "not a journal": "{}"} {
+			sm, state, run := start(t)
+			if err := os.WriteFile(journal.Path(state, run), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Log(name)
+			blocked(t, sm, edited, state, journal.Path(state, run))
+			blocked(t, sm, y, state, journal.Path(state, run))
+		}
+	})
+	t.Run("state directory with a glob character", func(t *testing.T) {
+		sm, state := newSim(), filepath.Join(t.TempDir(), "run[1]")
+		run := refused(t, sm, y, state)
+		blocked(t, sm, edited, state, run)
+	})
+	t.Run("an untouched run of another spec", func(t *testing.T) {
+		// Held before any member, then edited: nothing to protect, so a new run
+		// starts. Once that one is under way the first must not come back to life.
+		sm, state := newSim(), t.TempDir()
+		e := engine(t, sm, y, state)
+		e.opt.BeforeMember = func(context.Context, *journal.Journal, *journal.Member) error { return fmt.Errorf("not yet") }
+		if err := e.Run(context.Background()); Code(err) != ExitHeld {
+			t.Fatal(err)
+		}
+		held := specYAML("")
+		if err := engine(t, sm, held, state).Run(context.Background()); Code(err) != ExitHeld || len(sm.applied) != 1 {
+			t.Fatalf("a run that changed nothing must not block: %v %v", err, sm.applied)
+		}
+		blocked(t, sm, y, state, "unfinished")
+	})
+	t.Run("archived", func(t *testing.T) {
+		sm, state, run := start(t)
+		sm.files["cp-b"][manifestPath] = sm.files["cp-c"][manifestPath] // rolled back by hand
+		sm.files["cp-b"][policyPath] = sm.files["cp-c"][policyPath]
+		os.Mkdir(filepath.Join(state, "archive"), 0o700)
+		if err := os.Rename(journal.Path(state, run), filepath.Join(state, "archive", run+".json")); err != nil {
+			t.Fatal(err)
+		}
+		if err := engine(t, sm, strings.Replace(y, narrow, wide, 1), state).Run(context.Background()); err != nil {
+			t.Fatalf("a run put aside no longer blocks: %v", err)
+		}
+	})
+}
+
+func TestResumeWithEditedSpec(t *testing.T) {
+	sm, state := newSim(), t.TempDir()
+	orig := sm.files["cp-b"][manifestPath]
+	y := specYAML("") // count before: 2 is already wrong on the changed member
+	run := refused(t, sm, y, state)
+	var log string
+	resume := func(y, run string) error {
+		e := engine(t, sm, y, state)
+		e.opt.Resume = run
+		err := e.Run(context.Background())
+		log = e.opt.Log.(*bytes.Buffer).String()
+		return err
+	}
+
+	if err := resume(strings.Replace(y, narrow, wide, 1), "20200101-000000-deadbeef"); err == nil || !strings.Contains(err.Error(), "no journal") {
+		t.Fatalf("an unknown run: %v", err)
+	}
+	if err := resume(y, run); err == nil || !strings.Contains(err.Error(), "--retry-failed") {
+		t.Fatalf("--resume with the same spec is a plain rerun: %v", err)
+	}
+	if err := resume(y+"snapshotDir: /root/elsewhere\n", run); Code(err) != ExitGate || !strings.Contains(log, "snapshotDir cannot change") {
+		t.Fatalf("the originals are in the old directory: %v\n%s", err, log)
+	}
+	const admission = "/etc/kubernetes/admission.yaml"
+	for _, f := range sm.files {
+		f[admission] = "kind: AdmissionConfiguration\n"
+	}
+	if err := resume(strings.Replace(y, "  restart: [", "    - path: "+admission+"\n  restart: [", 1), run); Code(err) != ExitGate || !strings.Contains(log, snapName(admission)) {
+		t.Fatalf("a newly listed file has no original on the changed member: %v\n%s", err, log)
+	}
+	if err := resume("# still too narrow\n"+y, run); Code(err) != ExitGate || !strings.Contains(err.Error(), "etcd-certfile") {
+		t.Fatalf("the gate still compares with the original: %v", err)
+	}
+	dropped := strings.Replace(strings.Replace(y, narrow, wide, 1), "    - path: "+policyPath+"\n      change: required\n      count: {pattern: '^\\s*- level:', before: 2, after: 3}\n", "", 1)
+	if err := resume(dropped, run); Code(err) != ExitGate || !strings.Contains(err.Error(), policyPath+": changed but expected unchanged") {
+		t.Fatalf("a file the run has gated once stays in the gate: %v", err)
+	}
+	if len(sm.applied) != 3 {
+		t.Fatalf("applied %v", sm.applied)
+	}
+
+	fixed := strings.Replace(y, narrow, wide, 1)
+	e := engine(t, sm, fixed, state)
+	e.opt.Resume = run
+	if err := e.Plan(context.Background()); err != nil {
+		t.Fatalf("plan --resume must check the original, not the changed file: %v", err)
+	}
+	if err := resume(fixed, run); Code(err) != ExitHeld {
+		t.Fatalf("resume: %v", err)
+	}
+	for i, want := range []int{ExitHeld, ExitOK} { // from here it is this spec's own run
+		if err := engine(t, sm, fixed, state).Run(context.Background()); Code(err) != want {
+			t.Fatalf("rerun %d: %v", i+1, err)
+		}
+	}
+	j, err := engine(t, sm, fixed, state).Journal()
+	if err != nil || j.Done == nil || j.RunID != run {
+		t.Fatalf("journal %+v %v", j, err)
+	}
+	if got := sm.files["cp-b"][j.SnapshotDir+"/"+snapName(manifestPath)]; got != orig {
+		t.Fatalf("original lost: %q", got)
+	}
+	if md := report.Markdown(j); !strings.Contains(md, "Spec edited during the run") {
+		t.Fatal(md)
+	}
+	if err := resume(y, run); err == nil || !strings.Contains(err.Error(), "finished") {
+		t.Fatalf("a finished run cannot be resumed: %v", err)
+	}
+}
+
+// Members that finished under the old spec are redone under the new one, or the run
+// could end with members that differ.
+func TestResumeRedoesDoneMembers(t *testing.T) {
+	sm, state := newSim(), t.TempDir()
+	y := specYAML("")
+	if err := engine(t, sm, y, state).Run(context.Background()); Code(err) != ExitHeld {
+		t.Fatal(err)
+	}
+	j, _ := engine(t, sm, y, state).Journal()
+	clock := *j.Members[0].NodeClock
+	edited := strings.Replace(y, "hooks:", "# edited\nhooks:", 1) + "hold: {mode: none}\n"
+
+	dropped := strings.Replace(edited, "leaseLast: {name: vip}", "nodes: [cp-a, cp-c]", 1)
+	e := engine(t, sm, dropped, state)
+	e.opt.Resume = j.RunID
+	if err := e.Run(context.Background()); Code(err) != ExitGate || len(sm.applied) != 1 || !strings.Contains(e.opt.Log.(*bytes.Buffer).String(), "cp-b: already started") {
+		t.Fatalf("a changed member cannot leave the run: %v %v", err, sm.applied)
+	}
+
+	// Stopped between taking the new spec and its first member: the run still
+	// counts as started.
+	e = engine(t, sm, edited, state)
+	e.opt.Resume = j.RunID
+	e.opt.BeforeMember = func(context.Context, *journal.Journal, *journal.Member) error { return fmt.Errorf("not yet") }
+	if err := e.Run(context.Background()); Code(err) != ExitHeld {
+		t.Fatal(err)
+	}
+	if err := engine(t, sm, y, state).Run(context.Background()); Code(err) != ExitGate || !strings.Contains(err.Error(), "unfinished") {
+		t.Fatalf("edited back: %v", err)
+	}
+	if err := engine(t, sm, edited, state).Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(sm.applied, ",") != "cp-b,cp-b,cp-c,cp-a" {
+		t.Fatalf("applied %v", sm.applied)
+	}
+	j, _ = engine(t, sm, edited, state).Journal()
+	if !j.Members[0].NodeClock.Equal(clock) {
+		t.Fatal("the first snapshot's clock must survive")
 	}
 }
 

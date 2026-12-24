@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/gengwg/planestep/internal/gate"
@@ -43,12 +44,19 @@ type WatchSample struct {
 	Err         string           `json:"err,omitempty"`
 }
 
+// SpecEdit records that the run went on under an edited spec.
+type SpecEdit struct {
+	At   time.Time `json:"at"`
+	From string    `json:"from"` // sha256 of the spec until then
+}
+
 type Journal struct {
 	Name        string           `json:"name"`
 	RunID       string           `json:"runID"`
 	SpecPath    string           `json:"specPath"`
 	SpecSHA256  string           `json:"specSHA256"`
 	SnapshotDir string           `json:"snapshotDir"`
+	SpecEdits   []SpecEdit       `json:"specEdits,omitempty"`
 	Created     time.Time        `json:"created"`
 	Updated     time.Time        `json:"updated"`
 	Before      kube.NodeSummary `json:"nodesBefore"`
@@ -76,8 +84,37 @@ func Load(path string) (*Journal, error) {
 	if err := json.Unmarshal(b, &j); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
+	if j.RunID == "" || len(j.Members) == 0 {
+		return nil, fmt.Errorf("%s: not a run journal", path)
+	}
 	j.path = path
 	return &j, nil
+}
+
+// List reads every journal in dir, oldest run first. The error covers the files it
+// could not read; any of them may be a run that changed members.
+func List(dir string) ([]*Journal, error) {
+	files, err := os.ReadDir(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []*Journal
+	var errs []error
+	for _, f := range files {
+		if f.IsDir() || !strings.HasSuffix(f.Name(), ".json") {
+			continue
+		}
+		j, err := Load(filepath.Join(dir, f.Name()))
+		if err != nil {
+			errs = append(errs, err)
+		} else if j != nil {
+			out = append(out, j)
+		}
+	}
+	return out, errors.Join(errs...)
 }
 
 func New(path string) *Journal { return &Journal{path: path} }
@@ -100,6 +137,28 @@ func (j *Journal) Save() error {
 }
 
 func (j *Journal) File() string { return j.path }
+
+// Started lists the members the run may have changed. One that a resume queued again
+// is pending but still counts.
+func (j *Journal) Started() []string {
+	var out []string
+	for _, m := range j.Members {
+		if m.State != StatePending || m.Started != nil {
+			out = append(out, m.Node)
+		}
+	}
+	return out
+}
+
+// Member returns the run's record of node, or nil.
+func (j *Journal) Member(node string) *Member {
+	for _, m := range j.Members {
+		if m.Node == node {
+			return m
+		}
+	}
+	return nil
+}
 
 // Next returns the first member not done, or nil when every member is done.
 func (j *Journal) Next() *Member {

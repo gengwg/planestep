@@ -63,6 +63,11 @@ platform, and leaves the "when" to a hold hook now and to a request object later
   think of, and a spec cannot list what nobody thought of. So everything in
   `/etc/kubernetes/manifests` is snapshotted and must stay as it was unless the spec
   says otherwise. A config file elsewhere has to be listed.
+- **`--resume` starts over, with the first originals.** An edited spec may change the
+  apply as well as the gate, so members done under the old one are redone rather than
+  trusted, and the finished run means every member passed the same spec. Only the run's
+  ID and its snapshots carry over. Preflight checks `count.before` against the
+  snapshots, because the live files already carry the change.
 - **Node clock for the restart check.** The pod's `startedAt` comes from the node's
   clock, so the bar it is compared with is node time too: the later of the node
   clock at the first snapshot and the modification time of the last changed file. A
@@ -91,6 +96,9 @@ platform, and leaves the "when" to a hold hook now and to a request object later
 | unhealthy after the apply | member failed; exit 2 |
 | interrupted (SIGINT/SIGTERM, timeout of the whole run) | the apply's process group is stopped; the member stays `running`; exit 1; rerun resumes it against the first snapshot. A crash of planestep itself leaves the same state. |
 | failed member, rerun | refused until `--retry-failed`; the retry is checked the same way (gate against the original snapshot, restart after the last write) |
+| spec edited while a run is part-way, or another spec run | refused, exit 2, until `--resume RUN` or the journal is archived |
+| a journal in the state directory cannot be read | refused, exit 1: it may be a run that is part-way |
+| a retried member has no copy of a gated file from before the first apply | member failed before the apply; exit 1; put the original at the path named to go on |
 | a second run while one is active | refused by the state-directory lock |
 
 ## Self-service (Stage 2)

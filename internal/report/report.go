@@ -19,6 +19,9 @@ func Markdown(j *journal.Journal) string {
 	}
 	fmt.Fprintf(&b, "## %s (run %s, %s)\n\n", nonEmpty(j.Name, "control-plane rollout"), j.RunID, status)
 	fmt.Fprintf(&b, "- Spec sha256 `%s`, snapshots in `%s` on each member.\n", short(j.SpecSHA256, 12), j.SnapshotDir)
+	for _, ed := range j.SpecEdits {
+		fmt.Fprintf(&b, "- Spec edited during the run, %s (was sha256 `%s`); every member was redone under the new one.\n", ed.At.Format("2006-01-02 15:04 UTC"), short(ed.From, 12))
+	}
 	fmt.Fprintf(&b, "- Nodes before: %s.\n", j.Before)
 	if j.LeaseHolder != "" {
 		fmt.Fprintf(&b, "- Lease holder before: %s (went last).\n", j.LeaseHolder)

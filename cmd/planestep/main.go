@@ -30,8 +30,8 @@ var version = "dev"
 const usage = `planestep: gated, one-member-at-a-time changes to a Kubernetes control plane.
 
 Usage:
-  planestep plan    -f SPEC                 preflight and show what run would do (read-only)
-  planestep run     -f SPEC [--retry-failed] [--lease NS/NAME]
+  planestep plan    -f SPEC [--resume RUN]  preflight and show what run would do (read-only)
+  planestep run     -f SPEC [--retry-failed] [--resume RUN] [--lease NS/NAME]
                                             apply to the next member(s); resumes a held run
   planestep report  -f SPEC [--json]        render the run's journal
   planestep measure -f SPEC [--from T --to T | --settled]
@@ -74,6 +74,7 @@ func main() {
 	file := fs.String("f", "", "rollout spec")
 	state := fs.String("state", ".planestep", "state directory")
 	retry := fs.Bool("retry-failed", false, "retry a member whose earlier attempt failed")
+	resume := fs.String("resume", "", "go on with this unfinished run under a spec edited since it started: every member again, against the run's original snapshots")
 	lease := fs.String("lease", "", "run: hold this cluster Lease (NAMESPACE/NAME, e.g. planestep-system/planestep) so self-service passes wait")
 	asJSON := fs.Bool("json", false, "print JSON")
 	from := fs.String("from", "", "window start, RFC3339")
@@ -91,7 +92,7 @@ func main() {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	opt := rollout.Options{StateDir: *state, Log: os.Stdout, Stdin: os.Stdin, RetryFailed: *retry}
+	opt := rollout.Options{StateDir: *state, Log: os.Stdout, Stdin: os.Stdin, RetryFailed: *retry, Resume: *resume}
 	if cmd == "run" && *lease != "" {
 		release, err := takeLease(ctx, s, *lease, &opt)
 		if err != nil {
