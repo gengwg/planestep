@@ -252,7 +252,8 @@ Safety on top of Stage 1:
   of waiting out its duration (the Lease identity carries the host name and process
   ID; give each machine its own `--holder`, as the default does). A manual `planestep run --lease planestep-system/planestep`
   takes the same Lease and keeps it while the run is held between members (up to
-  2h; rerun within that), so manual and self-service runs exclude each other.
+  2h; rerun within that, with the same `--state`), so manual and self-service runs
+  exclude each other, and so do two manual runs with different state directories.
 - **Windows bind every member.** The window and the request (`suspend`, deletion)
   are checked again before each member, not only at the start. A member that has
   started finishes, so size `memberWindowLeft` to your longest member.

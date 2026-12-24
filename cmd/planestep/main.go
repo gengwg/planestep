@@ -10,8 +10,8 @@ import (
 	"os"
 	"os/signal"
 	"os/user"
+	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -93,12 +93,11 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	opt := rollout.Options{StateDir: *state, Log: os.Stdout, Stdin: os.Stdin, RetryFailed: *retry, Resume: *resume}
+	release := func() {}
 	if cmd == "run" && *lease != "" {
-		release, err := takeLease(ctx, s, *lease, &opt)
-		if err != nil {
+		if release, err = holdLease(s, *lease, &opt); err != nil {
 			exit(err)
 		}
-		defer release()
 	}
 	eng := rollout.New(s, execx.OS{}, opt)
 
@@ -115,7 +114,7 @@ func main() {
 			// renews it; it lapses on its own after 2h.
 			fmt.Fprintf(os.Stderr, "planestep: keeping lease %s while held; rerun within 2h to continue under it\n", *lease)
 		default:
-			releaseLease() // exit skips deferred calls
+			release()
 		}
 		exit(err)
 	case "report":
@@ -246,32 +245,40 @@ func defaultHolder() string {
 	return "planestep@" + h + "/" + u
 }
 
-var releaseLease = func() {}
-
-// takeLease holds the cluster Lease for the run and renews it before each member.
-func takeLease(ctx context.Context, s *spec.Spec, ref string, opt *rollout.Options) (func(), error) {
+// holdLease makes a run hold the cluster Lease and renew it before each member. The run
+// takes it only once nothing in its state directory refuses it, and release does nothing
+// before that, so a refused run cannot clear the Lease of the run it was refused for.
+func holdLease(s *spec.Spec, ref string, opt *rollout.Options) (release func(), err error) {
 	ns, name, ok := strings.Cut(ref, "/")
 	if !ok || ns == "" || name == "" {
 		return nil, fmt.Errorf("--lease wants NAMESPACE/NAME, got %q", ref)
 	}
+	dir, err := filepath.Abs(opt.StateDir)
+	if err != nil {
+		return nil, err
+	}
 	const ttl = 2 * time.Hour
-	holder := defaultHolder()
+	holder := defaultHolder() + ":" + dir // a run is its state directory, not its user
 	l := selfservice.NewLease(s.Kube, ns, name, execx.OS{}, time.Now)
-	if err := l.Lease(ctx, holder, ttl); err != nil {
-		return nil, &rollout.Error{Code: rollout.ExitGate, Msg: "lease " + ref + ": " + err.Error()}
+	taken := false
+	opt.Start = func(ctx context.Context) error {
+		if err := l.Lease(ctx, holder, ttl); err != nil {
+			return &rollout.Error{Code: rollout.ExitGate, Msg: "lease " + ref + ": " + err.Error()}
+		}
+		taken = true
+		return nil
 	}
 	opt.BeforeMember = func(ctx context.Context, _ *journal.Journal, _ *journal.Member) error {
 		return l.Lease(ctx, holder, ttl)
 	}
-	var once sync.Once
-	releaseLease = func() {
-		once.Do(func() {
-			c, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			defer cancel()
-			if err := l.ReleaseLease(c, holder); err != nil {
-				fmt.Fprintln(os.Stderr, "planestep: release lease:", err)
-			}
-		})
-	}
-	return releaseLease, nil
+	return func() {
+		if !taken {
+			return
+		}
+		c, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := l.ReleaseLease(c, holder); err != nil {
+			fmt.Fprintln(os.Stderr, "planestep: release lease:", err)
+		}
+	}, nil
 }

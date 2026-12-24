@@ -76,6 +76,9 @@ type Options struct {
 	// HealthWait bounds how long a readiness check retries before it counts as a
 	// failure (the API can blip while a VIP moves). Default 60s.
 	HealthWait time.Duration
+	// Start, if set, runs once the state directory is locked and no other run in it
+	// blocks this one, before anything else. An error stops the run.
+	Start func(ctx context.Context) error
 	// BeforeMember, if set, runs before each member is started or resumed. An
 	// error holds the run there (exit 3) with the error as the reason.
 	BeforeMember func(ctx context.Context, j *journal.Journal, next *journal.Member) error
@@ -633,6 +636,11 @@ func (e *Engine) runOnce(ctx context.Context) error {
 	j, err := e.openRun()
 	if err != nil {
 		return err
+	}
+	if e.opt.Start != nil {
+		if err := e.opt.Start(ctx); err != nil {
+			return err
+		}
 	}
 	if j == nil || j.SpecSHA256 != e.s.Hash {
 		p, err := e.Check(ctx, j)
