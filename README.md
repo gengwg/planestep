@@ -256,9 +256,18 @@ Safety on top of Stage 1:
   dies holding the Lease, the next pass on the same machine takes it back instead
   of waiting out its duration (the Lease identity carries the host name and process
   ID; give each machine its own `--holder`, as the default does). A manual `planestep run --lease planestep-system/planestep`
-  takes the same Lease and keeps it while the run is held between members (up to
-  2h; rerun within that, with the same `--state`), so manual and self-service runs
-  exclude each other, and so do two manual runs with different state directories.
+  takes the same Lease, so manual and self-service runs exclude each other, and so
+  do two manual runs with different state directories. It gives the Lease
+  back when the run is done, or stopped before starting a member. A run that stops
+  part-way (held, refused, failed, interrupted) keeps it: go on with the same
+  `--state` and `--lease`. The Lease lapses 2h after it was last renewed, so do
+  not leave a run part-way for longer.
+- **Freeing a Lease by hand.** After a crash or a rollback, the Lease stays with the
+  old run until it lapses. If you can go on with that run, do: it takes its own
+  Lease back at once. If you rolled it back or finished it by hand, check that no
+  `planestep` is still working on the cluster, archive the run's journal, then
+  `kubectl -n planestep-system delete lease planestep`. The next run creates it
+  again.
 - **Windows bind every member.** The window and the request (`suspend`, deletion)
   are checked again before each member, not only at the start. A member that has
   started finishes, so size `memberWindowLeft` to your longest member.

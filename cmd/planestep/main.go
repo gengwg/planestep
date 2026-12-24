@@ -93,9 +93,9 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	opt := rollout.Options{StateDir: *state, Log: os.Stdout, Stdin: os.Stdin, RetryFailed: *retry, Resume: *resume}
-	release := func() {}
+	leaveLease := func(bool) {}
 	if cmd == "run" && *lease != "" {
-		if release, err = holdLease(s, *lease, &opt); err != nil {
+		if leaveLease, err = holdLease(s, *lease, &opt); err != nil {
 			exit(err)
 		}
 	}
@@ -106,16 +106,7 @@ func main() {
 		exit(eng.Plan(ctx))
 	case "run":
 		err := eng.Run(ctx)
-		switch {
-		case *lease == "":
-		case rollout.Code(err) == rollout.ExitHeld:
-			// Keep the lease across the hold so a self-service pass cannot start
-			// another change on a partly changed control plane. The next run
-			// renews it; it lapses on its own after 2h.
-			fmt.Fprintf(os.Stderr, "planestep: keeping lease %s while held; rerun within 2h to continue under it\n", *lease)
-		default:
-			release()
-		}
+		leaveLease(eng.PartWay())
 		exit(err)
 	case "report":
 		j, err := eng.Journal()
@@ -246,9 +237,13 @@ func defaultHolder() string {
 }
 
 // holdLease makes a run hold the cluster Lease and renew it before each member. The run
-// takes it only once nothing in its state directory refuses it, and release does nothing
+// takes it only once nothing in its state directory refuses it, and leave does nothing
 // before that, so a refused run cannot clear the Lease of the run it was refused for.
-func holdLease(s *spec.Spec, ref string, opt *rollout.Options) (release func(), err error) {
+//
+// leave gives the Lease back, unless the run is part-way: whether it is held, refused or
+// interrupted, no other runner may start on a partly changed control plane. The next run
+// from the same state directory renews it; it lapses on its own after 2h.
+func holdLease(s *spec.Spec, ref string, opt *rollout.Options) (leave func(partWay bool), err error) {
 	ns, name, ok := strings.Cut(ref, "/")
 	if !ok || ns == "" || name == "" {
 		return nil, fmt.Errorf("--lease wants NAMESPACE/NAME, got %q", ref)
@@ -271,8 +266,12 @@ func holdLease(s *spec.Spec, ref string, opt *rollout.Options) (release func(), 
 	opt.BeforeMember = func(ctx context.Context, _ *journal.Journal, _ *journal.Member) error {
 		return l.Lease(ctx, holder, ttl)
 	}
-	return func() {
+	return func(partWay bool) {
 		if !taken {
+			return
+		}
+		if partWay {
+			fmt.Fprintf(os.Stderr, "planestep: keeping lease %s while this run is part-way; go on with the same --state and --lease within 2h\n", ref)
 			return
 		}
 		c, cancel := context.WithTimeout(context.Background(), 30*time.Second)

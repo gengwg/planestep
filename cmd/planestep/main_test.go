@@ -48,7 +48,9 @@ exit $rc
 `
 
 const fakeApply = `#!/bin/sh
-sed -i 's/maxbackup=10/maxbackup=30/; s#/pki/#/other/#' "$FAKE/$1/etc/kubernetes/manifests/kube-apiserver.yaml"
+M=$FAKE/$1/etc/kubernetes/manifests
+sed -i 's/maxbackup=10/maxbackup=30/; s#/pki/#/other/#' "$M/kube-apiserver.yaml"
+[ ! -e "$FAKE/hook" ] || . "$FAKE/hook"
 date -u +%Y-%m-%dT%H:%M:%SZ > "$FAKE/$1/started"
 echo "$1" >> "$FAKE/applied"
 `
@@ -97,14 +99,19 @@ func (c *cluster) read(name string) string {
 // run runs planestep and fails the test unless it exits with code.
 func (c *cluster) run(code int, args ...string) string {
 	c.t.Helper()
+	got, out := c.exec(args...)
+	if got != code {
+		c.t.Fatalf("planestep %s: exit %d, want %d\n%s", strings.Join(args, " "), got, code, out)
+	}
+	return out
+}
+
+func (c *cluster) exec(args ...string) (code int, out string) {
 	cmd := exec.Command(os.Args[0], args...)
 	cmd.Dir = c.dir
 	cmd.Env = append(os.Environ(), "FAKE="+c.dir, "PATH="+filepath.Join(c.dir, "bin")+":"+os.Getenv("PATH"), "KUBECONFIG=/dev/null")
-	out, _ := cmd.CombinedOutput()
-	if got := cmd.ProcessState.ExitCode(); got != code {
-		c.t.Fatalf("planestep %s: exit %d, want %d\n%s", strings.Join(args, " "), got, code, out)
-	}
-	return string(out)
+	b, _ := cmd.CombinedOutput()
+	return cmd.ProcessState.ExitCode(), string(b)
 }
 
 func (c *cluster) holder() string {
@@ -114,6 +121,8 @@ func (c *cluster) holder() string {
 	json.Unmarshal([]byte(c.read("lease.json")), &l)
 	return l.Spec.HolderIdentity
 }
+
+const lease = "planestep-system/planestep"
 
 const cliSpec = `
 name: cli test
@@ -174,8 +183,13 @@ func TestMeasureReportsHostsItCouldNotRead(t *testing.T) {
 func TestLeaseBelongsToOneRun(t *testing.T) {
 	c := newCluster(t)
 	s := c.write("spec.yaml", fmt.Sprintf(cliSpec, `audit-log-maxbackup, etcd-certfile`))
+	c.write("cp-a/down", "")
+	c.run(2, "run", "-f", s, "--state", "a", "--lease", lease)
+	if h := c.holder(); h != "" || c.read("lease.json") == "" {
+		t.Fatalf("a run that started no member gives the lease back: %q", h)
+	}
+	os.Remove(filepath.Join(c.dir, "cp-a", "down"))
 	other := c.write("other.yaml", fmt.Sprintf(cliSpec, `maxbackup, certfile`))
-	const lease = "planestep-system/planestep"
 	c.run(3, "run", "-f", s, "--state", "a", "--lease", lease)
 	mine := c.holder()
 	if mine == "" {
@@ -205,5 +219,77 @@ func TestLeaseBelongsToOneRun(t *testing.T) {
 	c.run(0, "run", "-f", s, "--state", "a", "--lease", lease)
 	if h := c.holder(); h != "" {
 		t.Fatalf("a finished run gives the lease back: %q", h)
+	}
+}
+
+// However a run stops, its Lease keeps other state directories out for as long as a
+// member is part-way, and lets the run itself go on.
+func TestLeaseKeptWhilePartWay(t *testing.T) {
+	wide, narrow := fmt.Sprintf(cliSpec, `audit-log-maxbackup, etcd-certfile`), fmt.Sprintf(cliSpec, `audit-log-maxbackup`)
+	resume := func(c *cluster, s string) []string {
+		runs, _ := filepath.Glob(filepath.Join(c.dir, "a", "*.json"))
+		if len(runs) != 1 {
+			t.Fatalf("journals %v", runs)
+		}
+		return []string{"run", "-f", s, "--state", "a", "--lease", lease, "--resume", strings.TrimSuffix(filepath.Base(runs[0]), ".json")}
+	}
+	for name, stop := range map[string]func(c *cluster, s string){
+		"gate refusal": func(c *cluster, s string) {
+			c.write("spec.yaml", narrow)
+			c.run(2, "run", "-f", s, "--state", "a", "--lease", lease)
+			c.write("spec.yaml", wide)
+		},
+		"apply fails": func(c *cluster, s string) {
+			c.write("hook", "exit 1")
+			c.run(1, "run", "-f", s, "--state", "a", "--lease", lease)
+		},
+		"interrupt": func(c *cluster, s string) {
+			c.write("hook", "kill -INT $(ps -o ppid= -p $$); sleep 5")
+			if out := c.run(1, "run", "-f", s, "--state", "a", "--lease", lease); !strings.Contains(out, "interrupted during apply") {
+				t.Fatal(out)
+			}
+		},
+		"held, then the edited spec fails preflight": func(c *cluster, s string) {
+			c.run(3, "run", "-f", s, "--state", "a", "--lease", lease)
+			c.write("spec.yaml", strings.Replace(wide, "before: 1", "before: 7", 1))
+			if out := c.run(2, resume(c, s)...); !strings.Contains(out, "preflight found") {
+				t.Fatal(out)
+			}
+			c.write("spec.yaml", wide)
+		},
+		"held, then unhealthy": func(c *cluster, s string) {
+			c.run(3, "run", "-f", s, "--state", "a", "--lease", lease)
+			nodes := c.read("nodes.json")
+			c.write("nodes.json", strings.Replace(nodes, "True", "False", 1))
+			c.write("spec.yaml", "# edited\n"+wide) // preflight does not retry for a minute
+			c.run(2, resume(c, s)...)
+			c.write("nodes.json", nodes)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newCluster(t)
+			s := c.write("spec.yaml", wide)
+			stop(c, s)
+			os.Remove(filepath.Join(c.dir, "hook"))
+			mine, applied := c.holder(), c.read("applied")
+			if mine == "" {
+				t.Fatal("the lease was given up with a member part-way")
+			}
+			if out := c.run(2, "run", "-f", s, "--state", "b", "--lease", lease); !strings.Contains(out, "lease held by") || c.read("applied") != applied {
+				t.Fatalf("another state directory must wait:\n%s", out)
+			}
+			args := resume(c, s)
+			if name == "apply fails" {
+				args = append(args, "--retry-failed")
+			}
+			for code, out := 3, ""; code != 0; {
+				if code, out = c.exec(args...); code != 0 && code != 3 {
+					t.Fatalf("the run itself must go on: exit %d\n%s", code, out)
+				}
+			}
+			if h := c.holder(); h != "" || !strings.HasSuffix(c.read("applied"), "cp-a\ncp-b\ncp-c\n") {
+				t.Fatalf("holder %q, applied %q", h, c.read("applied"))
+			}
+		})
 	}
 }

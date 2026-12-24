@@ -92,6 +92,7 @@ type Engine struct {
 	kube *kube.Client
 	rem  remote.Remote
 	opt  Options
+	cur  *journal.Journal // the run Run worked on
 }
 
 func New(s *spec.Spec, r execx.Runner, opt Options) *Engine {
@@ -662,6 +663,7 @@ func (e *Engine) runOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	e.cur = j
 	if e.opt.Start != nil {
 		if err := e.opt.Start(ctx); err != nil {
 			return err
@@ -706,6 +708,7 @@ func (e *Engine) runOnce(ctx context.Context) error {
 		if err := j.Save(); err != nil {
 			return err
 		}
+		e.cur = j
 		e.event(j, nil, "preflight-ok", "preflight passed; journal "+j.File())
 	} else {
 		e.logf("resuming run %s from %s", j.RunID, j.File())
@@ -773,6 +776,12 @@ func (e *Engine) runOnce(ctx context.Context) error {
 			return err
 		}
 	}
+}
+
+// PartWay reports whether Run left its run unfinished with a member started, however it
+// stopped: nothing else may change the control plane until it is finished or undone.
+func (e *Engine) PartWay() bool {
+	return e.cur != nil && e.cur.Done == nil && len(e.cur.Started()) > 0
 }
 
 // checkLeaseOnResume re-reads the lease: if it moved to a pending member that is not
