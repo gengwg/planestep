@@ -561,6 +561,14 @@ func TestReviewFixes(t *testing.T) {
 		}
 		abs, _ := filepath.Abs(r.StateDir)
 		dirs, _ := filepath.Glob(filepath.Join(abs, "*_gone_*"))
+		files, _ := filepath.Glob(filepath.Join(dirs[0], "*.json"))
+		if len(files) != 1 || os.WriteFile(files[0], []byte(`{"runID": "2026`), 0o600) != nil {
+			t.Fatalf("journal %v", files)
+		}
+		r.Pass(context.Background())
+		if s := c.status("next"); s.Phase != PhasePending || s.Reason != "Blocked" || !strings.Contains(s.Message, dirs[0]) {
+			t.Fatalf("a journal that cannot be read may be a half-done run: %+v", s)
+		}
 		os.MkdirAll(filepath.Join(abs, "archive"), 0o700)
 		if len(dirs) != 1 || os.Rename(dirs[0], filepath.Join(abs, "archive", filepath.Base(dirs[0]))) != nil {
 			t.Fatalf("archive %v", dirs)
