@@ -469,7 +469,7 @@ func (e *Engine) snapshot(ctx context.Context, host, dir string, paths []string,
 
 // Plan prints the preflight and what run would do, changing nothing.
 func (e *Engine) Plan(ctx context.Context) error {
-	j, err := e.openRun()
+	j, err := e.openRun(ctx)
 	if err != nil {
 		return err
 	}
@@ -562,11 +562,32 @@ func (e *Engine) watchSet(order []string) map[string]bool {
 // openRun returns the run to go on with: this spec's newest unfinished one, or the one
 // named by Resume. nil means start a new run, which is refused while another run is
 // part-way: it would take the files that run changed for the originals. A journal that
-// cannot be read may be such a run, so it blocks too.
-func (e *Engine) openRun() (*journal.Journal, error) {
-	runs, err := journal.List(e.opt.StateDir)
+// cannot be read may be such a run, so it blocks too. Runs on other clusters do not
+// count; one that does not record its cluster does.
+func (e *Engine) openRun(ctx context.Context) (*journal.Journal, error) {
+	all, err := journal.List(e.opt.StateDir)
 	if err != nil {
-		return nil, fail(ExitError, "cannot tell whether an earlier run is unfinished: %v; repair the file, or check the members and move it out of %s", err, e.opt.StateDir)
+		return nil, fail(ExitError, "cannot tell whether an earlier run is unfinished: %v; repair the file, or check the members and move it out of %s. "+
+			"If it is from another cluster, use another --state for this one", err, e.opt.StateDir)
+	}
+	var runs []*journal.Journal
+	here := ""
+	for _, j := range all {
+		if j.Done == nil && j.Cluster != "" {
+			if here == "" {
+				err := e.healthy(ctx, func() (err error) { here, err = e.kube.ClusterID(ctx); return err })
+				if err != nil {
+					return nil, fail(ExitError, "cannot tell whether unfinished run %s is on this cluster: %v; if it is not, use another --state for this one", j.RunID, err)
+				}
+			}
+			if j.Cluster != here {
+				if j.RunID == e.opt.Resume {
+					return nil, fail(ExitGate, "run %s is on another cluster (see kube in %s)", j.RunID, j.SpecPath)
+				}
+				continue
+			}
+		}
+		runs = append(runs, j)
 	}
 	var open *journal.Journal
 	for _, j := range runs {
@@ -587,9 +608,13 @@ func (e *Engine) openRun() (*journal.Journal, error) {
 	}
 	for _, j := range runs {
 		if started := j.Started(); j != open && j.Done == nil && len(started) > 0 {
+			other := ""
+			if j.Cluster == "" {
+				other = ". It does not record its cluster (an older version did not); if that is not this one, use another --state here"
+			}
 			return nil, fail(ExitGate, "run %s (spec %s) is unfinished and already started %s; a new run would take the files it changed for the originals. "+
-				"To go on with that run under this spec, add --resume %s. If you finished it or rolled it back by hand, move %s to %s",
-				j.RunID, j.SpecPath, strings.Join(started, ", "), j.RunID, j.File(), filepath.Join(e.opt.StateDir, "archive"))
+				"To go on with that run under this spec, add --resume %s. If you finished it or rolled it back by hand, move %s to %s%s",
+				j.RunID, j.SpecPath, strings.Join(started, ", "), j.RunID, j.File(), filepath.Join(e.opt.StateDir, "archive"), other)
 		}
 	}
 	return open, nil
@@ -633,7 +658,7 @@ func (e *Engine) runOnce(ctx context.Context) error {
 		return err
 	}
 	defer unlock()
-	j, err := e.openRun()
+	j, err := e.openRun(ctx)
 	if err != nil {
 		return err
 	}
@@ -659,6 +684,9 @@ func (e *Engine) runOnce(ctx context.Context) error {
 		if j == nil {
 			j = journal.New(journal.Path(e.opt.StateDir, runID))
 			j.RunID, j.Created, j.Before = runID, now, p.Nodes
+			if j.Cluster, err = e.kube.ClusterID(ctx); err != nil {
+				e.logf("note: cannot identify the cluster (%v); until this run is done it blocks runs on any cluster with this state directory", err)
+			}
 		} else {
 			e.logf("run %s goes on under the edited spec, from the first member", runID)
 			j.SpecEdits = append(j.SpecEdits, journal.SpecEdit{At: now, From: j.SpecSHA256})

@@ -57,6 +57,7 @@ type Journal struct {
 	SpecSHA256  string           `json:"specSHA256"`
 	SnapshotDir string           `json:"snapshotDir"`
 	SpecEdits   []SpecEdit       `json:"specEdits,omitempty"`
+	Cluster     string           `json:"cluster,omitempty"` // see kube.ClusterID; empty if it could not be read
 	Created     time.Time        `json:"created"`
 	Updated     time.Time        `json:"updated"`
 	Before      kube.NodeSummary `json:"nodesBefore"`

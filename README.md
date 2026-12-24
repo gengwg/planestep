@@ -105,9 +105,12 @@ already changed for the originals. There are two ways on:
 - If you rolled the members back or finished by hand, move the run's journal
   (`<state>/RUN.json`) to `<state>/archive/`.
 
-A journal that cannot be read blocks as well. The check covers one state directory, so
-always use the same `--state` for a cluster; the default is relative to the current
-directory.
+A journal that cannot be read blocks as well. Runs on other clusters do not: a journal
+records the UID of its cluster's `kube-system` namespace. One without it (from an older
+version, or a kubeconfig that cannot read the namespace) blocks every cluster, so give the
+other clusters their own `--state` until that run is done. The check covers one state
+directory, so always use the same `--state` for a cluster; the default is relative to the
+current directory.
 
 A timeout or interrupt stops the apply command's whole process
 group, so no stray `ansible-playbook` keeps working on the node.

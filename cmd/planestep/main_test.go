@@ -25,6 +25,7 @@ func TestMain(m *testing.M) {
 const fakeKubectl = `#!/bin/sh
 case "$*" in
 *" get --raw /readyz"*) echo ok ;;
+*" get namespace kube-system "*) cat "$FAKE/cluster" ;;
 *" get nodes "*) cat "$FAKE/nodes.json" ;;
 *" get pod "*)
   n=$(echo "$*" | sed 's/.*kube-apiserver-\([a-z-]*\) .*/\1/')
@@ -71,6 +72,7 @@ func newCluster(t *testing.T) *cluster {
 			"    - --audit-log-path="+c.dir+"/"+n+"/audit.log\n    - --audit-log-maxbackup=10\n    - --etcd-certfile=/pki/x.pem\n")
 		c.write(n+"/etc/kubernetes/manifests/etcd.yaml", "    - etcd\n")
 	}
+	c.write("cluster", "uid-1")
 	c.write("nodes.json", `{"items":[`+strings.Join(items, ",")+`]}`)
 	return c
 }

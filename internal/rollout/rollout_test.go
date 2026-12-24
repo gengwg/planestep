@@ -34,6 +34,7 @@ type sim struct {
 	started    map[string]time.Time         // node -> apiserver start
 	mtimes     map[string]time.Time         // host+path -> last write
 	holder     string
+	cluster    string // UID of the kube-system namespace; empty means it cannot be read
 	notReady   map[string]bool
 	readyzFail int                 // fail this many readyz calls
 	hosts      map[string][]string // --list-hosts answers; default the host itself
@@ -45,7 +46,7 @@ type sim struct {
 }
 
 func newSim() *sim {
-	s := &sim{files: map[string]map[string]string{}, started: map[string]time.Time{}, mtimes: map[string]time.Time{}, holder: "cp-a", applyRestart: true, notReady: map[string]bool{}, hosts: map[string][]string{}}
+	s := &sim{files: map[string]map[string]string{}, started: map[string]time.Time{}, mtimes: map[string]time.Time{}, holder: "cp-a", cluster: "uid-1", applyRestart: true, notReady: map[string]bool{}, hosts: map[string][]string{}}
 	for _, n := range []string{"cp-a", "cp-b", "cp-c"} {
 		s.files[n] = map[string]string{
 			manifestPath: "    - kube-apiserver\n    - --audit-log-maxbackup=10\n    - --etcd-certfile=/pki/" + n + ".pem\n",
@@ -86,6 +87,11 @@ func (s *sim) run(c execx.Cmd) (execx.Result, error) {
 				return execx.Result{ExitCode: 1}, fmt.Errorf("readyz: connection refused")
 			}
 			return ok("ok")
+		case strings.Contains(args, "get namespace kube-system"):
+			if s.cluster == "" {
+				return execx.Result{ExitCode: 1}, fmt.Errorf("namespaces is forbidden")
+			}
+			return ok(s.cluster)
 		case strings.Contains(args, "get nodes"):
 			sel := strings.Contains(args, "-l ")
 			return ok(s.nodesJSON(sel))
@@ -511,6 +517,98 @@ func TestEditedSpecDoesNotStartOver(t *testing.T) {
 		if err := engine(t, sm, strings.Replace(y, narrow, wide, 1), state).Run(context.Background()); err != nil {
 			t.Fatalf("a run put aside no longer blocks: %v", err)
 		}
+	})
+}
+
+func TestSharedStateDirectory(t *testing.T) {
+	y, edited := specYAML(""), specYAML("# another change\n")
+	run := func(sm *sim, y, state, resume string) error {
+		e := engine(t, sm, y, state)
+		e.opt.Resume = resume
+		return e.Run(context.Background())
+	}
+	// held leaves cluster uid-1 held after its first member and returns a second
+	// cluster with the same member names.
+	held := func(t *testing.T) (a, b *sim, state, runID string) {
+		a, b, state = newSim(), newSim(), t.TempDir()
+		b.cluster = "uid-2"
+		if err := run(a, y, state, ""); Code(err) != ExitHeld {
+			t.Fatal(err)
+		}
+		j, err := engine(t, a, y, state).Journal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a, b, state, j.RunID
+	}
+	refusedWith := func(t *testing.T, sm *sim, y, state, resume string, want ...string) {
+		t.Helper()
+		n := len(sm.applied)
+		err := run(sm, y, state, resume)
+		if err == nil || len(sm.applied) != n {
+			t.Fatalf("want a refusal with nothing applied: %v %v", err, sm.applied)
+		}
+		for _, w := range want {
+			if !strings.Contains(err.Error(), w) {
+				t.Fatalf("want %q in: %v", w, err)
+			}
+		}
+	}
+	t.Run("another cluster", func(t *testing.T) {
+		a, b, state, runID := held(t)
+		refusedWith(t, b, edited, state, runID, "another cluster")
+		for i, want := range []int{ExitHeld, ExitHeld, ExitOK} {
+			if err := run(b, edited, state, ""); Code(err) != want {
+				t.Fatalf("cluster b, run %d: %v", i+1, err)
+			}
+			refusedWith(t, a, edited, state, "", runID) // still part-way on its own cluster
+		}
+		for i, want := range []int{ExitHeld, ExitOK} {
+			if err := run(a, y, state, ""); Code(err) != want {
+				t.Fatalf("cluster a, rerun %d: %v", i+1, err)
+			}
+		}
+	})
+	t.Run("the same spec on another cluster", func(t *testing.T) {
+		// kube.context left out: the spec follows the current context.
+		_, b, state, _ := held(t)
+		e := engine(t, b, y, state)
+		e.opt.Now = func() time.Time { return time.Now().Add(time.Minute) }
+		if err := e.Run(context.Background()); Code(err) != ExitHeld || strings.Join(b.applied, ",") != "cp-b" {
+			t.Fatalf("must start its own run, not go on with the other cluster's: %v %v", err, b.applied)
+		}
+	})
+	t.Run("cluster cannot be read", func(t *testing.T) {
+		_, b, state, runID := held(t)
+		b.cluster = ""
+		refusedWith(t, b, edited, state, "", runID, "forbidden", "--state")
+	})
+	t.Run("run that does not record its cluster", func(t *testing.T) {
+		a, b, state, _ := held(t)
+		j, _ := engine(t, a, y, state).Journal()
+		j.Cluster = ""
+		if err := j.Save(); err != nil {
+			t.Fatal(err)
+		}
+		refusedWith(t, b, edited, state, "", j.RunID, "older version", "--state", "archive")
+		if err := run(a, y, state, ""); Code(err) != ExitHeld || len(a.applied) != 2 {
+			t.Fatalf("it still resumes: %v", err)
+		}
+	})
+	t.Run("unreadable journal", func(t *testing.T) {
+		_, b, state, runID := held(t)
+		if err := os.WriteFile(journal.Path(state, runID), []byte("{"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		refusedWith(t, b, edited, state, "", runID, "--state")
+	})
+	t.Run("a run that could not read its cluster", func(t *testing.T) {
+		a, b, state := newSim(), newSim(), t.TempDir()
+		a.cluster = ""
+		if err := run(a, y, state, ""); Code(err) != ExitHeld {
+			t.Fatalf("not a reason to refuse a run: %v", err)
+		}
+		refusedWith(t, b, edited, state, "", "--state")
 	})
 }
 
