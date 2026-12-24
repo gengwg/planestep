@@ -133,7 +133,7 @@ group, so no stray `ansible-playbook` keeps working on the node.
 - Undeclared change stops the run before the next member, with the original files in
   the snapshot directory. Rollback is copying them back (`cat x.pre > x`, which the
   kubelet picks up for manifests), removing the files that did not exist before (the
-  refusal and the report name them; they have no `.pre`), then archiving the run's
+  error and the report name them; they have no `.pre`), then archiving the run's
   journal and, with `--lease`, [freeing the Lease](#self-service).
 - Refuses single-member control planes.
 - Reads with `kubectl` and Ansible ad hoc or SSH; no agent on the nodes, nothing

@@ -30,7 +30,7 @@ type Member struct {
 	Finished  *time.Time           `json:"finished,omitempty"`
 	NodeClock *time.Time           `json:"nodeClock,omitempty"` // node time at the first snapshot; nil means the originals are not saved yet
 	Files     []string             `json:"files,omitempty"`     // every path covered by the first snapshot; none in a member an older version started
-	Absent    []string             `json:"absent,omitempty"`    // those of Files that did not exist then
+	Absent    []string             `json:"absent,omitempty"`    // files known not to have existed then
 	Gate      *gate.Result         `json:"gate,omitempty"`
 	Restarted map[string]time.Time `json:"restarted,omitempty"`
 	Watch     []WatchSample        `json:"watch,omitempty"`

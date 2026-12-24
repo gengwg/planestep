@@ -91,7 +91,7 @@ platform, and leaves the "when" to a hold hook now and to a request object later
 | cluster unhealthy before a member (after 60s of retries) | member stays pending; exit 2; rerun continues once healthy |
 | lease moved to a pending member that is not last (on resume) | nothing changes; exit 2 |
 | snapshot from another run already on the member | member failed before any apply, and again on `--retry-failed` until the copy is moved aside; exit 1 |
-| apply fails | member marked failed; exit 1; journal and apply log kept |
+| apply fails | member marked failed; exit 1; journal and apply log kept; any manifest it created is named |
 | gate refuses | member marked failed; exit 2; originals in `snapshotDir`; next member untouched |
 | no restart after the last config write within `restartTimeout` | member failed; exit 2 |
 | unhealthy after the apply | member failed; exit 2 |
@@ -99,7 +99,7 @@ platform, and leaves the "when" to a hold hook now and to a request object later
 | failed member, rerun | refused until `--retry-failed`; the retry is checked the same way (gate against the original snapshot, restart after the last write) |
 | spec edited while a run is part-way, or another spec run | refused, exit 2, until `--resume RUN` or the journal is archived |
 | a journal in the state directory cannot be read | refused, exit 1: it may be a run that is part-way |
-| a retried member has lost a copy from before the first apply | member failed before the apply; exit 1; put the original at the path named to go on |
+| a retried member has lost a copy from before the first apply | member failed before the apply; exit 1; put the original at the path named, or an empty file if there was none, to go on |
 | a member left part-way by a version that saved only the listed files | goes on; the unlisted manifests are not checked on that member, and the log says so |
 | stopped part-way with `--lease` | the Lease is kept, so other state directories wait until the run is finished, or 2h |
 | a second run while one is active | refused by the state-directory lock |

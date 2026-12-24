@@ -1000,12 +1000,28 @@ func (e *Engine) member(ctx context.Context, j *journal.Journal, m *journal.Memb
 	_ = j.Save()
 	vars := map[string]string{"node": m.Node, "host": m.Host, "run": j.RunID}
 	e.logf("apply: %s (log %s)", strings.Join(spec.Expand(e.s.Apply.Argv, vars), " "), logPath)
+	// Without a gate result, look for manifests the apply left behind: there is no
+	// snapshot of them to copy back. ctx may be cancelled by now.
+	leftBehind := func() string {
+		c, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		has, err := e.manifests(c, m.Host, manifestDir)
+		if err != nil {
+			return fmt.Sprintf("; could not check %s for new files: %v", manifestDir, err)
+		}
+		for _, p := range has {
+			if absentBefore(m, p) {
+				m.Absent = union(m.Absent, []string{p})
+			}
+		}
+		return removeToRollBack(m.Absent)
+	}
 	if err := e.command(ctx, e.s.Apply, vars, logPath); err != nil {
 		stop()
 		if ctx.Err() != nil {
-			return interrupted("apply")
+			return interrupted("apply" + leftBehind())
 		}
-		return failMember(ExitError, "apply failed: %v (log %s)", err, logPath)
+		return failMember(ExitError, "apply failed: %v (log %s)%s", err, logPath, leftBehind())
 	}
 
 	var after map[string]string
@@ -1021,9 +1037,9 @@ func (e *Engine) member(ctx context.Context, j *journal.Journal, m *journal.Memb
 	if err != nil {
 		stop()
 		if ctx.Err() != nil {
-			return interrupted("verify")
+			return interrupted("verify" + leftBehind())
 		}
-		return failMember(ExitError, "read files after the apply: %v", err)
+		return failMember(ExitError, "read files after the apply: %v%s", err, leftBehind())
 	}
 	var g gate.Result
 	for i := range e.s.Expect.Files {
@@ -1039,12 +1055,8 @@ func (e *Engine) member(ctx context.Context, j *journal.Journal, m *journal.Memb
 	}
 	if !g.OK() {
 		stop()
-		undo := ""
-		if c := g.Created(); len(c) > 0 {
-			undo = "; " + strings.Join(c, ", ") + " did not exist before: to roll back, remove it"
-		}
 		return failMember(ExitGate, "gate refused: %s. Snapshots of the originals are in %s on %s%s",
-			strings.Join(g.Problems(), "; "), j.SnapshotDir, m.Host, undo)
+			strings.Join(g.Problems(), "; "), j.SnapshotDir, m.Host, removeToRollBack(g.Created()))
 	}
 
 	since := restartSince(*m.NodeClock, g, mtimes)
@@ -1093,6 +1105,14 @@ func (e *Engine) member(ctx context.Context, j *journal.Journal, m *journal.Memb
 	return nil
 }
 
+// removeToRollBack is the end of an error that leaves files the snapshots cannot undo.
+func removeToRollBack(created []string) string {
+	if len(created) == 0 {
+		return ""
+	}
+	return "; " + strings.Join(created, ", ") + " did not exist before: to roll back, remove it"
+}
+
 // restartSince is the time a restart must come after for the new config to be live:
 // the later of the first attempt's node clock and the last write to any file that
 // changed. A process started before the final write may hold the old config.
@@ -1128,7 +1148,7 @@ func (e *Engine) readSnapshot(ctx context.Context, host, dir string, m *journal.
 		}
 	}
 	if len(lost) > 0 {
-		return nil, fmt.Errorf("no copy from before the first apply of %s on %s; put the original there to go on", strings.Join(lost, ", "), host)
+		return nil, fmt.Errorf("no copy from before the first apply of %s on %s; to go on, put the original there, or an empty file if there was none", strings.Join(lost, ", "), host)
 	}
 	return out, nil
 }
